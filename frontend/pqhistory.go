@@ -29,6 +29,9 @@ import (
 // around the index read catches that.
 const pqHistoryTail = 100
 
+// pqSchemeBonsai is the only PQ signature scheme a receiver can use.
+const pqSchemeBonsai = 1
+
 // pqOutpoint names a PQ output by transaction ID (protocol order) and index in
 // the transaction's outpoint space.
 type pqOutpoint struct {
@@ -40,20 +43,21 @@ type pqOutpoint struct {
 // range.end, that pay the receiver in the range or spend those payments. See
 // service.proto for the contract.
 func (s *lwdStreamer) GetPqReceiverHistory(req *walletrpc.PqReceiverHistoryRequest, resp walletrpc.CompactTxStreamer_GetPqReceiverHistoryServer) error {
-	common.Log.Debugf("gRPC GetPqReceiverHistory(%+v)\n", req)
+	common.Log.Debugf("gRPC GetPqReceiverHistory(end %d)\n", req.GetRange().GetEnd().GetHeight())
 	hrp, supported := common.PQSupport()
 	if !supported {
 		return status.Error(codes.Unimplemented,
 			"GetPqReceiverHistory: the node does not support PQ addresses")
 	}
 	receiver := req.Receiver
-	if receiver == nil || receiver.Format != 0 || receiver.Scheme > math.MaxUint8 || len(receiver.Commitment) != 32 {
+	if receiver == nil || receiver.Format != 0 || receiver.Scheme != pqSchemeBonsai || len(receiver.Commitment) != 32 {
 		return status.Error(codes.InvalidArgument,
-			"GetPqReceiverHistory: receiver must be a format 0 output with a 1-byte scheme and a 32-byte commitment")
+			"GetPqReceiverHistory: receiver must be a format 0 Bonsai output with a 32-byte commitment")
 	}
-	if req.Range == nil || req.Range.Start == nil || req.Range.End == nil || len(req.Range.End.Hash) != 32 {
+	if req.Range == nil || req.Range.Start == nil || req.Range.End == nil || len(req.Range.Start.Hash) != 0 ||
+		len(req.Range.End.Hash) != 32 || len(req.Range.PoolTypes) != 0 {
 		return status.Error(codes.InvalidArgument,
-			"GetPqReceiverHistory: range needs a start height and an end height and 32-byte hash")
+			"GetPqReceiverHistory: range needs a start height, an end height and 32-byte hash, and no pool filter")
 	}
 	start, end := req.Range.Start.Height, req.Range.End.Height
 	if start > end || end > math.MaxInt32 {
@@ -81,12 +85,13 @@ func (s *lwdStreamer) GetPqReceiverHistory(req *walletrpc.PqReceiverHistoryReque
 		return err
 	}
 
+	// Rows are sent as they are found. The client keeps them only if the
+	// stream ends without an error.
 	unspent := make(map[pqOutpoint]struct{})
-	var rows []*walletrpc.RawTransaction
 	if start < tailStart {
-		lock := pqaddress.Lock{Format: 0, Scheme: uint8(receiver.Scheme)} // Scheme checked above
+		lock := pqaddress.Lock{Format: 0, Scheme: pqSchemeBonsai}
 		copy(lock.Commitment[:], receiver.Commitment)
-		rows, err = s.pqIndexRows(ctx, pqaddress.Encode(hrp, lock), receiver, start, tailStart-1, tail[0].PrevHash, unspent)
+		err = s.pqIndexRows(ctx, resp, pqaddress.Encode(hrp, lock), receiver, start, tailStart-1, tail[0].PrevHash, unspent)
 		if err != nil {
 			return err
 		}
@@ -96,24 +101,28 @@ func (s *lwdStreamer) GetPqReceiverHistory(req *walletrpc.PqReceiverHistoryReque
 			if !pqTouch(tx, receiver, unspent) {
 				continue
 			}
-			raw, err := s.GetTransaction(ctx, &walletrpc.TxFilter{Hash: tx.Txid})
+			raw, err := pqMinedTransaction(ctx, s, tx.Txid, block.Height, block.Height)
 			if err != nil {
 				return err
 			}
-			if raw.Height != block.Height {
-				return status.Errorf(codes.Aborted,
-					"GetPqReceiverHistory: transaction in block %d is now at height %d; retry at a new tip",
-					block.Height, raw.Height)
+			if err := resp.Send(raw); err != nil {
+				return err
 			}
-			rows = append(rows, raw)
-		}
-	}
-	for _, row := range rows {
-		if err := resp.Send(row); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+// pqMinedTransaction returns the transaction with ID txid (protocol order),
+// or Aborted if the node no longer has it mined at a height in [low, high].
+func pqMinedTransaction(ctx context.Context, s *lwdStreamer, txid []byte, low, high uint64) (*walletrpc.RawTransaction, error) {
+	raw, err := s.GetTransaction(ctx, &walletrpc.TxFilter{Hash: txid})
+	if status.Code(err) == codes.NotFound || err == nil && (raw.Height < low || raw.Height > high) {
+		return nil, status.Errorf(codes.Aborted,
+			"GetPqReceiverHistory: transaction %x is no longer mined in [%d, %d]; retry at a new tip",
+			hash32.ReverseSlice(txid), low, high)
+	}
+	return raw, err
 }
 
 // pqTailBlocks returns the compact blocks at heights low through high, in
@@ -143,21 +152,20 @@ func pqTailBlocks(ctx context.Context, cache *common.BlockCache, low, high uint6
 	}
 }
 
-// pqIndexRows returns the transactions at heights low through high that touch
+// pqIndexRows sends the transactions at heights low through high that touch
 // receiver, read from the node's address index, and records the receiver's
 // unspent outputs in unspent. boundaryHash is the requested chain's block at
 // high: the node must report the same block before and after the read, or
 // pqIndexRows returns Aborted.
-func (s *lwdStreamer) pqIndexRows(ctx context.Context, address string, receiver *walletrpc.PqOutputData, low, high uint64, boundaryHash []byte, unspent map[pqOutpoint]struct{}) ([]*walletrpc.RawTransaction, error) {
+func (s *lwdStreamer) pqIndexRows(ctx context.Context, resp walletrpc.CompactTxStreamer_GetPqReceiverHistoryServer, address string, receiver *walletrpc.PqOutputData, low, high uint64, boundaryHash []byte, unspent map[pqOutpoint]struct{}) error {
 	if err := checkPqBoundary(ctx, high, boundaryHash); err != nil {
-		return nil, err
+		return err
 	}
 	// The genesis block has no PQ outputs, and getaddresstxids reads an end
 	// height of zero as "to the tip".
 	if low == 0 {
 		low = 1
 	}
-	var rows []*walletrpc.RawTransaction
 	if low <= high {
 		param, err := json.Marshal(&common.ZcashdRpcRequestGetaddresstxids{
 			Addresses: []string{address},
@@ -165,16 +173,16 @@ func (s *lwdStreamer) pqIndexRows(ctx context.Context, address string, receiver 
 			End:       high,
 		})
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "GetPqReceiverHistory: %s", err)
+			return status.Errorf(codes.Internal, "GetPqReceiverHistory: %s", err)
 		}
 		result, rpcErr := common.RawRequest(ctx, "getaddresstxids", []json.RawMessage{param})
 		if rpcErr != nil {
-			return nil, status.Errorf(codes.Unavailable,
+			return status.Errorf(codes.Unavailable,
 				"GetPqReceiverHistory: getaddresstxids failed: %s", rpcErr)
 		}
 		var txids []string
 		if err := json.Unmarshal(result, &txids); err != nil {
-			return nil, status.Errorf(codes.Internal,
+			return status.Errorf(codes.Internal,
 				"GetPqReceiverHistory: error unmarshalling getaddresstxids reply: %s", err)
 		}
 		// getaddresstxids lists transactions in chain order, which pqTouch
@@ -182,35 +190,29 @@ func (s *lwdStreamer) pqIndexRows(ctx context.Context, address string, receiver 
 		for _, txidHex := range txids {
 			txid, err := hash32.Decode(txidHex)
 			if err != nil {
-				return nil, status.Errorf(codes.Internal,
+				return status.Errorf(codes.Internal,
 					"GetPqReceiverHistory: bad txid %q from getaddresstxids: %s", txidHex, err)
 			}
 			txid = hash32.Reverse(txid) // to protocol order
-			raw, err := s.GetTransaction(ctx, &walletrpc.TxFilter{Hash: hash32.ToSlice(txid)})
+			raw, err := pqMinedTransaction(ctx, s, hash32.ToSlice(txid), low, high)
 			if err != nil {
-				return nil, err
-			}
-			if raw.Height < low || raw.Height > high {
-				return nil, status.Errorf(codes.Aborted,
-					"GetPqReceiverHistory: transaction %s has height %d outside [%d, %d]; retry at a new tip",
-					txidHex, raw.Height, low, high)
+				return err
 			}
 			tx := parser.NewTransaction()
 			rest, err := tx.ParseFromSlice(raw.Data)
 			if err != nil || len(rest) != 0 {
-				return nil, status.Errorf(codes.Internal,
+				return status.Errorf(codes.Internal,
 					"GetPqReceiverHistory: cannot parse transaction %s: %v", txidHex, err)
 			}
 			tx.SetTxID(txid)
 			if pqTouch(tx.ToCompact(0), receiver, unspent) {
-				rows = append(rows, raw)
+				if err := resp.Send(raw); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	if err := checkPqBoundary(ctx, high, boundaryHash); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return checkPqBoundary(ctx, high, boundaryHash)
 }
 
 // checkPqBoundary returns Aborted unless the node's best-chain block at height

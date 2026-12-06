@@ -11,9 +11,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/zcash/lightwalletd/common"
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser"
@@ -21,8 +21,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
-const pqHistoryTestCache = "pqhistorytestcache"
 
 // pqHistoryStream collects the rows a GetPqReceiverHistory call sends.
 type pqHistoryStream struct {
@@ -135,9 +133,7 @@ const (
 // boundaryFork picks the fork byte of the hash that getblockhash returns.
 func pqHistorySetup(t *testing.T, boundaryFork func() byte, rawHeight func(pqTestTx) int64) *lwdStreamer {
 	t.Helper()
-	os.RemoveAll(pqHistoryTestCache)
-	t.Cleanup(func() { os.RemoveAll(pqHistoryTestCache) })
-	cache := common.NewBlockCache(pqHistoryTestCache, unitTestChain, pqTestTailStart, 0)
+	cache := common.NewBlockCache(t.TempDir(), unitTestChain, pqTestTailStart, 0)
 	t.Cleanup(cache.Close)
 	for h := uint64(pqTestTailStart); h <= pqTestTip; h++ {
 		block := &walletrpc.CompactBlock{Height: h, Hash: pqTestHash(0, h), PrevHash: pqTestHash(0, h-1)}
@@ -183,6 +179,9 @@ func pqHistorySetup(t *testing.T, boundaryFork func() byte, rawHeight func(pqTes
 			}
 			for _, tx := range pqChain {
 				if txidHex == hex.EncodeToString(hash32.ReverseSlice(tx.txid())) {
+					if rawHeight(tx) == pqTxGone {
+						return nil, &btcjson.RPCError{Code: btcjson.ErrRPCNoTxInfo, Message: "No such mempool or blockchain transaction"}
+					}
 					return json.Marshal(map[string]any{"hex": hex.EncodeToString(tx.raw()), "height": rawHeight(tx)})
 				}
 			}
@@ -205,6 +204,9 @@ func pqRequest(start uint64) *walletrpc.PqReceiverHistoryRequest {
 }
 
 func minedHeight(tx pqTestTx) int64 { return int64(tx.height) }
+
+// pqTxGone makes the node stub answer that it has no such transaction.
+const pqTxGone = -2
 
 func sameChain() byte { return 0 }
 
@@ -268,6 +270,12 @@ func TestGetPqReceiverHistoryAborts(t *testing.T) {
 			}
 			return int64(tx.height)
 		}},
+		{name: "indexed transaction no longer known", boundary: sameChain, height: func(tx pqTestTx) int64 {
+			if tx.id == pqPay.id {
+				return pqTxGone
+			}
+			return int64(tx.height)
+		}},
 		{name: "tail transaction no longer in its block", boundary: sameChain, height: func(tx pqTestTx) int64 {
 			// The node reports -1 for a transaction mined only on a side chain.
 			if tx.id == pqSpendTail.id {
@@ -290,9 +298,6 @@ func TestGetPqReceiverHistoryAborts(t *testing.T) {
 			if status.Code(err) != codes.Aborted {
 				t.Fatalf("got %v, want Aborted", err)
 			}
-			if len(stream.rows) != 0 {
-				t.Fatalf("sent %d rows before aborting", len(stream.rows))
-			}
 		})
 	}
 }
@@ -302,11 +307,15 @@ func TestGetPqReceiverHistoryRejects(t *testing.T) {
 	lwd := pqHistorySetup(t, sameChain, minedHeight)
 
 	badScheme := pqRequest(20)
-	badScheme.Receiver.Scheme = 256
+	badScheme.Receiver.Scheme = 2
+	startHash := pqRequest(20)
+	startHash.Range.Start.Hash = pqTestHash(0, 20)
+	filtered := pqRequest(20)
+	filtered.Range.PoolTypes = []walletrpc.PoolType{walletrpc.PoolType_TRANSPARENT}
 	backwards := pqRequest(pqTestTip + 1)
 	noHash := pqRequest(20)
 	noHash.Range.End.Hash = nil
-	for _, req := range []*walletrpc.PqReceiverHistoryRequest{badScheme, backwards, noHash} {
+	for _, req := range []*walletrpc.PqReceiverHistoryRequest{badScheme, startHash, filtered, backwards, noHash} {
 		if err := lwd.GetPqReceiverHistory(req, &pqHistoryStream{}); status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("got %v, want InvalidArgument", err)
 		}
