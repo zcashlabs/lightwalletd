@@ -400,10 +400,9 @@ service CompactTxStreamer {
 
     // Return, in chain order, every transaction in `range` on the chain that
     // ends at `range.end` that either creates a PQ output to `receiver` or
-    // spends one created in `range`. Each transaction is returned once, so a
-    // transaction that spends an output created before `range.start` is
-    // returned only if it also pays `receiver`. Mempool transactions are
-    // never returned, and each row's `height` is its mined height.
+    // spends one created in `range`. Each transaction is returned once.
+    // Mempool transactions are never returned, and each row's `height` is its
+    // mined height.
     //
     // Successful end of stream certifies that the reply is complete for that
     // chain, including an empty reply. If the server cannot certify that,
