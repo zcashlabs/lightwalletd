@@ -140,12 +140,25 @@ func pqTailBlocks(ctx context.Context, cache *common.BlockCache, low, high uint6
 			return nil, status.Errorf(codes.Aborted,
 				"GetPqReceiverHistory: block %d is not on the requested chain; retry at a new tip", h)
 		}
-		blocks[h-low] = block
+		blocks[h-low] = pqOnly(block)
 		want = block.PrevHash
 		if h == low {
 			return blocks, nil
 		}
 	}
+}
+
+// pqOnly returns block with only what the history walk reads: its height,
+// hashes, and the IDs and PQ inputs and outputs of its PQ transactions. The
+// full block would stay alive for the rest of the request.
+func pqOnly(block *walletrpc.CompactBlock) *walletrpc.CompactBlock {
+	slim := &walletrpc.CompactBlock{Height: block.Height, Hash: block.Hash, PrevHash: block.PrevHash}
+	for _, tx := range block.Vtx {
+		if len(tx.PqVin) != 0 || len(tx.PqVout) != 0 {
+			slim.Vtx = append(slim.Vtx, &walletrpc.CompactTx{Txid: tx.Txid, PqVin: tx.PqVin, PqVout: tx.PqVout})
+		}
+	}
+	return slim
 }
 
 // pqIndexRows sends the transactions at heights low through high that touch
