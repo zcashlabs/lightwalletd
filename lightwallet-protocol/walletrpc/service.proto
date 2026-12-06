@@ -273,10 +273,11 @@ message SubtreeRoot {
 // A request for the history of one PQ receiver. `receiver` names the receiver
 // by its output format, scheme and commitment, not by an address string, so
 // the request does not depend on address encoding, and must be a format 0,
-// scheme 1 (Bonsai) output. `range.start` gives only a height. `range.end`
-// gives both the height and the 32-byte hash, in protocol order, of the block
-// that ends the chain the reply describes. `range.poolTypes` must be empty.
-// Servers answer other requests with `INVALID_ARGUMENT`.
+// scheme 1 (Bonsai) output. `range.start` gives only a height, no greater
+// than `range.end`'s. `range.end` gives both the height and the 32-byte hash,
+// in protocol order, of the block that ends the chain the reply describes.
+// `range.poolTypes` must be empty. Servers answer other requests with
+// `INVALID_ARGUMENT`.
 message PqReceiverHistoryRequest {
     PqOutputData receiver = 1;
     BlockRange range = 2;

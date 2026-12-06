@@ -45,7 +45,7 @@ type pqOutpoint struct {
 func (s *lwdStreamer) GetPqReceiverHistory(req *walletrpc.PqReceiverHistoryRequest, resp walletrpc.CompactTxStreamer_GetPqReceiverHistoryServer) error {
 	common.Log.Debugf("gRPC GetPqReceiverHistory(end %d)\n", req.GetRange().GetEnd().GetHeight())
 	hrp, supported := common.PQSupport()
-	if !supported {
+	if !supported || common.DarksideEnabled {
 		return status.Error(codes.Unimplemented,
 			"GetPqReceiverHistory: the node does not support PQ addresses")
 	}
@@ -62,10 +62,6 @@ func (s *lwdStreamer) GetPqReceiverHistory(req *walletrpc.PqReceiverHistoryReque
 	start, end := req.Range.Start.Height, req.Range.End.Height
 	if start > end || end > math.MaxInt32 {
 		return status.Error(codes.InvalidArgument, "GetPqReceiverHistory: invalid block range")
-	}
-	if end-start > maxTaddrTxBlockSpan {
-		return status.Errorf(codes.InvalidArgument,
-			"GetPqReceiverHistory: block range too wide (%d blocks, limit %d)", end-start, maxTaddrTxBlockSpan)
 	}
 
 	ctx, cancel := context.WithTimeout(resp.Context(), 30*time.Second)
