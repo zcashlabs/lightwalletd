@@ -112,13 +112,12 @@ type CompactTxStreamerClient interface {
 	// Mempool transactions are not included in the results.
 	// The address may be a PQ address; see `Address`.
 	GetTaddressTransactions(ctx context.Context, in *TransparentAddressBlockFilter, opts ...grpc.CallOption) (grpc.ServerStreamingClient[RawTransaction], error)
-	// Return the transactions, on the chain that ends at `range.end`, that
-	// create a PQ output to `receiver` at a height in `range`, followed in
-	// chain order by the transactions that spend those outputs at or below
-	// `range.end.height`. A transaction that does both is returned once.
-	// Transactions that spend outputs created before `range.start` are not
-	// returned. Rows are in chain order, mempool transactions are never
-	// returned, and each row's `height` is its mined height.
+	// Return, in chain order, every transaction in `range` on the chain that
+	// ends at `range.end` that either creates a PQ output to `receiver` or
+	// spends one created in `range`. Each transaction is returned once, so a
+	// transaction that spends an output created before `range.start` is
+	// returned only if it also pays `receiver`. Mempool transactions are
+	// never returned, and each row's `height` is its mined height.
 	//
 	// Successful end of stream certifies that the reply is complete for that
 	// chain, including an empty reply. If the server cannot certify that,
@@ -553,13 +552,12 @@ type CompactTxStreamerServer interface {
 	// Mempool transactions are not included in the results.
 	// The address may be a PQ address; see `Address`.
 	GetTaddressTransactions(*TransparentAddressBlockFilter, grpc.ServerStreamingServer[RawTransaction]) error
-	// Return the transactions, on the chain that ends at `range.end`, that
-	// create a PQ output to `receiver` at a height in `range`, followed in
-	// chain order by the transactions that spend those outputs at or below
-	// `range.end.height`. A transaction that does both is returned once.
-	// Transactions that spend outputs created before `range.start` are not
-	// returned. Rows are in chain order, mempool transactions are never
-	// returned, and each row's `height` is its mined height.
+	// Return, in chain order, every transaction in `range` on the chain that
+	// ends at `range.end` that either creates a PQ output to `receiver` or
+	// spends one created in `range`. Each transaction is returned once, so a
+	// transaction that spends an output created before `range.start` is
+	// returned only if it also pays `receiver`. Mempool transactions are
+	// never returned, and each row's `height` is its mined height.
 	//
 	// Successful end of stream certifies that the reply is complete for that
 	// chain, including an empty reply. If the server cannot certify that,

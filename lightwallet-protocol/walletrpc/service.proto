@@ -272,9 +272,11 @@ message SubtreeRoot {
 
 // A request for the history of one PQ receiver. `receiver` names the receiver
 // by its output format, scheme and commitment, not by an address string, so
-// the request does not depend on address encoding. `range.start` needs only a
-// height. `range.end` needs both the height and the 32-byte hash, in protocol
-// order, of the block that ends the chain the reply describes.
+// the request does not depend on address encoding, and must be a format 0,
+// scheme 1 (Bonsai) output. `range.start` gives only a height. `range.end`
+// gives both the height and the 32-byte hash, in protocol order, of the block
+// that ends the chain the reply describes. `range.poolTypes` must be empty.
+// Servers answer other requests with `INVALID_ARGUMENT`.
 message PqReceiverHistoryRequest {
     PqOutputData receiver = 1;
     BlockRange range = 2;
@@ -396,13 +398,12 @@ service CompactTxStreamer {
     // The address may be a PQ address; see `Address`.
     rpc GetTaddressTransactions(TransparentAddressBlockFilter) returns (stream RawTransaction) {}
 
-    // Return the transactions, on the chain that ends at `range.end`, that
-    // create a PQ output to `receiver` at a height in `range`, followed in
-    // chain order by the transactions that spend those outputs at or below
-    // `range.end.height`. A transaction that does both is returned once.
-    // Transactions that spend outputs created before `range.start` are not
-    // returned. Rows are in chain order, mempool transactions are never
-    // returned, and each row's `height` is its mined height.
+    // Return, in chain order, every transaction in `range` on the chain that
+    // ends at `range.end` that either creates a PQ output to `receiver` or
+    // spends one created in `range`. Each transaction is returned once, so a
+    // transaction that spends an output created before `range.start` is
+    // returned only if it also pays `receiver`. Mempool transactions are
+    // never returned, and each row's `height` is its mined height.
     //
     // Successful end of stream certifies that the reply is complete for that
     // chain, including an empty reply. If the server cannot certify that,
