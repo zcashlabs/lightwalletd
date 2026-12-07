@@ -363,3 +363,61 @@ func TestCheckAddressSharedVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestGetTaddressBalanceStreamInvalidAddressPrecedesPQUnimplemented(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, cache := testsetup()
+	defer cache.Close()
+
+	common.SetPQSupport(pqaddress.HRPMainnet, false)
+	common.RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+		t.Fatal("backend must not be called for invalid or unsupported GetTaddressBalanceStream requests")
+		return nil, nil
+	}
+
+	for _, tc := range []struct {
+		name     string
+		addrs    []string
+		wantCode codes.Code
+	}{
+		{name: "valid_pq_then_wrong_network", addrs: []string{pqAddrMainnet, pqAddrTestnet}, wantCode: codes.InvalidArgument},
+		{name: "valid_pq_then_malformed", addrs: []string{pqAddrMainnet, "tu1invalid"}, wantCode: codes.InvalidArgument},
+		{name: "valid_pq_only", addrs: []string{pqAddrMainnet}, wantCode: codes.Unimplemented},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := lwd.GetTaddressBalanceStream(&testtaddrbalance{addrs: tc.addrs})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("addrs=%v: got %v (code=%v), want %v", tc.addrs, err, status.Code(err), tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestSendTransactionRejectsEmptyData(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, cache := testsetup()
+	defer cache.Close()
+
+	common.RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+		t.Fatal("backend must not be called for empty SendTransaction payload")
+		return nil, nil
+	}
+
+	for _, tc := range []struct {
+		name  string
+		rawtx *walletrpc.RawTransaction
+	}{
+		{name: "nil_request", rawtx: nil},
+		{name: "nil_data", rawtx: &walletrpc.RawTransaction{}},
+		{name: "empty_data", rawtx: &walletrpc.RawTransaction{Data: []byte{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := lwd.SendTransaction(context.Background(), tc.rawtx)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("got %v (code=%v), want InvalidArgument", err, status.Code(err))
+			}
+		})
+	}
+}

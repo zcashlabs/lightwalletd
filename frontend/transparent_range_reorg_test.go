@@ -78,6 +78,7 @@ func TestTransparentTransactionRangeChainChange(t *testing.T) {
 		omitEnd    bool
 		tip        uint64
 		txs        []transparentRangeBackendTx
+		skipIndex  bool
 		indexError bool
 		want       []transparentRangeBackendTx
 		wantCode   codes.Code
@@ -91,7 +92,9 @@ func TestTransparentTransactionRangeChainChange(t *testing.T) {
 		{name: "remined_below_start", start: start, end: end, txs: changed(int64(start-1), false), wantCode: codes.Aborted},
 		{name: "valid_prefix_then_side_chain", start: start, end: end, txs: prefixThen(-1, false), want: []transparentRangeBackendTx{first}, wantCode: codes.Aborted},
 		{name: "valid_prefix_then_missing_transaction", start: start, end: end, txs: prefixThen(0, true), want: []transparentRangeBackendTx{first}, wantCode: codes.NotFound},
-		{name: "reversed_range_preserves_backend_error", start: end, end: start, indexError: true, wantCode: codes.InvalidArgument},
+		{name: "reversed_range_rejected_before_backend", start: end, end: start, skipIndex: true, wantCode: codes.InvalidArgument},
+		{name: "omitted_end_below_start_rejected_before_index", start: end, omitEnd: true, tip: start, skipIndex: true, wantCode: codes.InvalidArgument},
+		{name: "backend_index_error_maps_to_invalid_argument", start: start, end: end, indexError: true, wantCode: codes.InvalidArgument},
 		{name: "zero_start_still_excludes_mempool", start: 0, end: 10, txs: changed(0, true), wantCode: codes.Aborted},
 		{name: "omitted_end_uses_concrete_tip", start: start, omitEnd: true, tip: end, txs: changed(int64(end), false), want: changed(int64(end), false), wantCode: codes.OK},
 		{name: "omitted_end_rejects_later_mined_height", start: start, omitEnd: true, tip: end, txs: changed(int64(end+1), false), wantCode: codes.Aborted},
@@ -111,12 +114,14 @@ func TestTransparentTransactionRangeChainChange(t *testing.T) {
 					for i, tx := range tc.txs {
 						ids[i] = tx.txid
 					}
-					indexStep := transparentRangeRPCStep{method: "getaddresstxids", result: ids}
-					if tc.indexError {
-						indexStep.result = nil
-						indexStep.rpcErr = map[string]any{"code": -8, "message": "start must be less than or equal to end"}
+					if !tc.skipIndex {
+						indexStep := transparentRangeRPCStep{method: "getaddresstxids", result: ids}
+						if tc.indexError {
+							indexStep.result = nil
+							indexStep.rpcErr = map[string]any{"code": -8, "message": "start must be less than or equal to end"}
+						}
+						steps = append(steps, indexStep)
 					}
-					steps = append(steps, indexStep)
 					for _, tx := range tc.txs {
 						txStep := transparentRangeRPCStep{method: "getrawtransaction", txid: tx.txid}
 						if tx.missing {

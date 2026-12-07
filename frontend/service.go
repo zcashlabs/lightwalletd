@@ -232,7 +232,12 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 		}
 		end = uint64(info.Blocks)
 	}
-	if end > start && end-start > maxTaddrTxBlockSpan {
+	if start > end {
+		return status.Errorf(codes.InvalidArgument,
+			"GetTaddressTransactions: start height %d exceeds end height %d",
+			start, end)
+	}
+	if end-start > maxTaddrTxBlockSpan {
 		return status.Errorf(codes.InvalidArgument,
 			"GetTaddressTransactions: block range too wide (%d blocks, limit %d)",
 			end-start, maxTaddrTxBlockSpan)
@@ -722,7 +727,7 @@ func (s *lwdStreamer) SendTransaction(ctx context.Context, rawtx *walletrpc.RawT
 	// "hex"             (string) The transaction hash in hex
 
 	// Verify rawtx
-	if rawtx == nil || rawtx.Data == nil {
+	if rawtx == nil || len(rawtx.Data) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "bad transaction data")
 	}
 	// Reject an oversized transaction before expanding it: the bytes below are
@@ -892,9 +897,12 @@ func (s *lwdStreamer) GetTaddressBalanceStream(addresses walletrpc.CompactTxStre
 		if err != nil {
 			return status.Errorf(codes.Internal, "GetTaddressBalanceStream Recv error: %s", err.Error())
 		}
-		// Validate and bound each address as it arrives, rather than
-		// accumulating unbounded, unvalidated input (GHSA-x4m7-3gpp-xc36).
-		address, err := checkAddress(addr.Address)
+		// Validate syntax/network and bound each address as it arrives, rather
+		// than accumulating unbounded, unvalidated input (GHSA-x4m7-3gpp-xc36).
+		// Defer PQ capability enforcement to getTaddressBalanceZcashdRpc so
+		// malformed or wrong-network addresses always fail with InvalidArgument
+		// before Unimplemented (cap-7).
+		address, _, err := parseAddress(addr.Address)
 		if err != nil {
 			return err
 		}
