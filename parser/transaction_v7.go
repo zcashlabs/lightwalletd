@@ -43,6 +43,7 @@ const (
 	bundleTypeSapling     = 2
 	bundleTypeOrchard     = 3
 	bundleTypeIronwood    = 4
+	bundleTypeFee         = 5
 )
 
 // Cap initial slice pre-allocation for v7 bundle maps so a malformed
@@ -113,34 +114,42 @@ func cappedPrealloc(count int) int {
 }
 
 // readV7ValuePoolDeltas reads mValuePoolDeltas and checks ZIP 248's ordering
-// and nonzero-value rules.
-func readV7ValuePoolDeltas(s *bytestring.String) ([]v7BundleID, error) {
+// and nonzero-value rules. It also returns the explicit v7 fee bundle delta
+// (bundle type 5, variant 0), if present.
+func readV7ValuePoolDeltas(s *bytestring.String) ([]v7BundleID, int64, error) {
 	var count int
 	if !s.ReadCompactSize(&count) {
-		return nil, errors.New("could not read mValuePoolDeltas count")
+		return nil, 0, errors.New("could not read mValuePoolDeltas count")
 	}
 	if err := rejectCountExceedingRemaining("mValuePoolDeltas", count, len(*s), minV7ValuePoolDeltaBytes); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	ids := make([]v7BundleID, 0, cappedPrealloc(count))
+	var feeDelta int64
 	for i := 0; i < count; i++ {
 		var id v7BundleID
 		if !readV7BundleID(s, &id) {
-			return nil, errors.New("could not read mValuePoolDeltas bundle identifier")
+			return nil, 0, errors.New("could not read mValuePoolDeltas bundle identifier")
 		}
 		if i > 0 && id.bundleType <= ids[i-1].bundleType {
-			return nil, fmt.Errorf("mValuePoolDeltas bundle type %d is not in strictly increasing order", id.bundleType)
+			return nil, 0, fmt.Errorf("mValuePoolDeltas bundle type %d is not in strictly increasing order", id.bundleType)
 		}
 		var value int64
 		if !s.ReadInt64(&value) {
-			return nil, errors.New("could not read mValuePoolDeltas value")
+			return nil, 0, errors.New("could not read mValuePoolDeltas value")
 		}
 		if value == 0 {
-			return nil, fmt.Errorf("mValuePoolDeltas has a zero value for bundle type %d", id.bundleType)
+			return nil, 0, fmt.Errorf("mValuePoolDeltas has a zero value for bundle type %d", id.bundleType)
+		}
+		if id.bundleType == bundleTypeFee {
+			if id.variant != 0 {
+				return nil, 0, fmt.Errorf("fee bundle variant %d is not supported", id.variant)
+			}
+			feeDelta = value
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, feeDelta, nil
 }
 
 // readV7EffectBundles reads mEffectBundles and checks that bundle types appear
@@ -272,10 +281,11 @@ func (tx *Transaction) parseV7(data []byte) ([]byte, error) {
 		return nil, errors.New("could not skip nExpiryHeight")
 	}
 
-	deltas, err := readV7ValuePoolDeltas(&s)
+	deltas, feeDelta, err := readV7ValuePoolDeltas(&s)
 	if err != nil {
 		return nil, err
 	}
+	tx.v7FeeDelta = feeDelta
 	effects, err := readV7EffectBundles(&s)
 	if err != nil {
 		return nil, err

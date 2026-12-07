@@ -17,11 +17,8 @@ import (
 	"github.com/zcash/lightwalletd/hash32"
 )
 
-// Registered effect-less ZIP 248 bundle types used in test fixtures.
-const (
-	bundleTypeFee = 5
-	bundleTypeNSM = 6
-)
+// Registered effect-less ZIP 248 bundle type used in test fixtures.
+const bundleTypeNSM = 6
 
 type v7TestDelta struct {
 	bundleType, variant int

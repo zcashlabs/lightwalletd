@@ -102,6 +102,28 @@ func NewDarksideStreamer(cache *common.BlockCache) (walletrpc.DarksideStreamerSe
 // since a request can check up to 10,000 addresses.
 var taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
 
+// parseAddress validates addr's syntax and network, returning its canonical
+// form (a t-address unchanged, or the lowercase metadata-free PQ string) and
+// whether it is a PQ address. It does not check whether the node supports PQ
+// addresses so batch callers can validate every address before checking
+// capability support.
+func parseAddress(addr string) (string, bool, error) {
+	if taddrRegexp.MatchString(addr) {
+		return addr, false, nil
+	}
+	hrp, _ := common.PQSupport()
+	lock, err := pqaddress.Parse(addr, hrp)
+	if err != nil {
+		var wrong *pqaddress.WrongNetworkError
+		if errors.As(err, &wrong) {
+			return "", false, status.Errorf(codes.InvalidArgument, "checkAddress: %q: %s", addr, err)
+		}
+		return "", false, status.Errorf(codes.InvalidArgument,
+			"checkAddress: %q is not a t-address or a PQ address", addr)
+	}
+	return pqaddress.Encode(hrp, lock), true, nil
+}
+
 // checkAddress returns addr in the form to send to the node: a t-address
 // unchanged, or the canonical string of a post-quantum (PQ) address, which
 // is lowercase and has no metadata items. Package pqaddress defines PQ
@@ -111,24 +133,17 @@ var taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
 // an invalid address, and Unimplemented for a valid PQ address when the node
 // does not support PQ addresses.
 func checkAddress(addr string) (string, error) {
-	if taddrRegexp.MatchString(addr) {
-		return addr, nil
-	}
-	hrp, supported := common.PQSupport()
-	lock, err := pqaddress.Parse(addr, hrp)
+	canonical, isPQ, err := parseAddress(addr)
 	if err != nil {
-		var wrong *pqaddress.WrongNetworkError
-		if errors.As(err, &wrong) {
-			return "", status.Errorf(codes.InvalidArgument, "checkAddress: %q: %s", addr, err)
+		return "", err
+	}
+	if isPQ {
+		if _, supported := common.PQSupport(); !supported {
+			return "", status.Errorf(codes.Unimplemented,
+				"checkAddress: %q: the node does not support PQ addresses", addr)
 		}
-		return "", status.Errorf(codes.InvalidArgument,
-			"checkAddress: %q is not a t-address or a PQ address", addr)
 	}
-	if !supported {
-		return "", status.Errorf(codes.Unimplemented,
-			"checkAddress: %q: the node does not support PQ addresses", addr)
-	}
-	return pqaddress.Encode(hrp, lock), nil
+	return canonical, nil
 }
 
 // GetLatestBlock returns the height and hash of the best chain.
@@ -741,22 +756,34 @@ func (s *lwdStreamer) SendTransaction(ctx context.Context, rawtx *walletrpc.RawT
 
 	// For some reason, the error responses are not JSON
 	if rpcErr != nil {
-		errParts := strings.SplitN(rpcErr.Error(), ":", 2)
-		if len(errParts) < 2 {
-			return nil, status.Errorf(codes.Unknown,
-				"sendTransaction couldn't parse sendrawtransaction error code, error: %s", rpcErr.Error())
+		if errors.Is(rpcErr, context.Canceled) || errors.Is(rpcErr, context.DeadlineExceeded) {
+			return nil, status.FromContextError(rpcErr).Err()
 		}
-		errMsg = strings.TrimSpace(errParts[1])
-		errCode, err = strconv.ParseInt(errParts[0], 10, 32)
-		if err != nil {
-			// This should never happen. We can't panic here, but it's that class of error.
-			// This is why we need integration testing to work better than regtest currently does. TODO.
-			return nil, status.Errorf(codes.Unknown,
-				"sendTransaction couldn't parse error code, error: %s", err.Error())
+		var jsonRPCErr *btcjson.RPCError
+		if errors.As(rpcErr, &jsonRPCErr) {
+			errCode = int64(jsonRPCErr.Code)
+			errMsg = jsonRPCErr.Message
+		} else if errParts := strings.SplitN(rpcErr.Error(), ":", 2); len(errParts) == 2 {
+			parsedCode, parseErr := strconv.ParseInt(strings.TrimSpace(errParts[0]), 10, 32)
+			if parseErr != nil {
+				return nil, status.Errorf(codes.Unavailable,
+					"SendTransaction: backend unavailable: %v", rpcErr)
+			}
+			errCode = parsedCode
+			errMsg = strings.TrimSpace(errParts[1])
+		} else {
+			return nil, status.Errorf(codes.Unavailable,
+				"SendTransaction: backend unavailable: %v", rpcErr)
 		}
 	} else {
-		// Return the transaction ID (txid) as hex string.
-		errMsg = string(result)
+		// Unquote JSON string txid from sendrawtransaction while tolerating raw
+		// string stubs used by legacy unit tests.
+		var txid string
+		if json.Unmarshal(result, &txid) == nil {
+			errMsg = txid
+		} else {
+			errMsg = string(result)
+		}
 	}
 
 	// TODO these are called Error but they aren't at the moment.
@@ -777,18 +804,30 @@ func getTaddressBalanceZcashdRpc(ctx context.Context, addressList []string) (*wa
 	}
 	// Eliminate duplicate addresses; zcashd sums per list entry, so a repeated
 	// address would otherwise inflate the balance it reports.
+	// Validate every address before enforcing PQ capability so malformed or
+	// wrong-network addresses always fail with InvalidArgument first.
 	addresses := make([]string, 0)
 	seen := make(map[string]struct{})
+	sawPQ := false
 	for _, addr := range addressList {
-		addr, err := checkAddress(addr)
+		canonical, isPQ, err := parseAddress(addr)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[addr]; dup {
+		if isPQ {
+			sawPQ = true
+		}
+		if _, dup := seen[canonical]; dup {
 			continue
 		}
-		seen[addr] = struct{}{}
-		addresses = append(addresses, addr)
+		seen[canonical] = struct{}{}
+		addresses = append(addresses, canonical)
+	}
+	if sawPQ {
+		if _, supported := common.PQSupport(); !supported {
+			return nil, status.Error(codes.Unimplemented,
+				"getTaddressBalanceZcashdRpc: the node does not support PQ addresses")
+		}
 	}
 	params := make([]json.RawMessage, 1)
 	addrList := &common.ZcashdRpcRequestGetaddressbalance{
@@ -930,8 +969,14 @@ func (s *lwdStreamer) GetMempoolTx(exclude *walletrpc.GetMempoolTxRequest, resp 
 		}
 	}
 	exclude.PoolTypes = common.CanonicalPoolTypes(exclude.PoolTypes)
-	if slices.Contains(exclude.PoolTypes, walletrpc.PoolType_POOL_TYPE_INVALID) {
-		return status.Errorf(codes.InvalidArgument, "invalid pool type requested")
+	if err := common.ValidatePoolTypes(exclude.PoolTypes); err != nil {
+		return err
+	}
+	if slices.Contains(exclude.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
+		if _, supported := common.PQSupport(); !supported {
+			return status.Error(codes.Unimplemented,
+				"GetMempoolTx: post-quantum transparent pool is not supported by this server")
+		}
 	}
 	if len(exclude.PoolTypes) == 0 {
 		// Return all shielded pools when no explicit pool filter is requested.
@@ -1162,18 +1207,30 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 			"getAddressUtxos: too many addresses (limit %d)", maxTaddrsPerRequest)
 	}
 	// Eliminate duplicate addresses; returned UTXO set doesn't change.
+	// Validate every address before enforcing PQ capability so malformed or
+	// wrong-network addresses always fail with InvalidArgument first.
 	addresses := make([]string, 0)
 	seen := make(map[string]struct{})
+	sawPQ := false
 	for _, a := range arg.Addresses {
-		a, err := checkAddress(a)
+		canonical, isPQ, err := parseAddress(a)
 		if err != nil {
 			return err
 		}
-		if _, dup := seen[a]; dup {
+		if isPQ {
+			sawPQ = true
+		}
+		if _, dup := seen[canonical]; dup {
 			continue
 		}
-		seen[a] = struct{}{}
-		addresses = append(addresses, a)
+		seen[canonical] = struct{}{}
+		addresses = append(addresses, canonical)
+	}
+	if sawPQ {
+		if _, supported := common.PQSupport(); !supported {
+			return status.Error(codes.Unimplemented,
+				"getAddressUtxos: the node does not support PQ addresses")
+		}
 	}
 	addrList := &common.ZcashdRpcRequestGetaddressutxos{
 		Addresses:   addresses,
@@ -1229,7 +1286,8 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 			Height:   uint64(utxo.Height),
 		}
 		// A PQ coin has no script; its address holds its lock.
-		if _, lock, err := pqaddress.Decode(utxo.Address); err == nil {
+		if hrp, lock, err := pqaddress.Decode(utxo.Address); err == nil {
+			reply.Address = pqaddress.Encode(hrp, lock)
 			reply.Pq = &walletrpc.PqOutputData{
 				Format:     uint32(lock.Format),
 				Scheme:     uint32(lock.Scheme),

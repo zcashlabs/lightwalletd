@@ -8,6 +8,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/zcash/lightwalletd/hash32"
 	"github.com/zcash/lightwalletd/parser/internal/bytestring"
@@ -37,10 +38,11 @@ type rawTransaction struct {
 	// zakura-core/common#775@7a69f4f7). Compact transactions omit both.
 	pqInputs  []txIn
 	pqOutputs []pqTxOut
-	// Whether a ZIP 248 v7 transaction carries a coinbase bundle, and its
-	// block height.
+	// Whether a ZIP 248 v7 transaction carries a coinbase bundle, its
+	// block height, and its explicit fee bundle delta (negative when paying a fee).
 	hasCoinbaseBundle bool
 	coinbaseHeight    uint32
+	v7FeeDelta        int64
 }
 
 // Txin format as described in https://en.bitcoin.it/wiki/Transaction
@@ -437,10 +439,14 @@ func (tx *Transaction) ToCompact(index int) *walletrpc.CompactTx {
 	if !tx.isCoinbase() {
 		vinLen = len(tx.transparentInputs)
 	}
+	var fee uint32
+	if tx.isZip248V7() && !tx.isCoinbase() && tx.v7FeeDelta < 0 && tx.v7FeeDelta >= -math.MaxUint32 {
+		fee = uint32(-tx.v7FeeDelta)
+	}
 	ctx := &walletrpc.CompactTx{
-		Index: uint64(index), // index is contextual
-		Txid:  hash32.ToSlice(tx.GetEncodableHash()),
-		//Fee:     0, // TODO: calculate fees
+		Index:           uint64(index), // index is contextual
+		Txid:            hash32.ToSlice(tx.GetEncodableHash()),
+		Fee:             fee,
 		Spends:          make([]*walletrpc.CompactSaplingSpend, len(tx.shieldedSpends)),
 		Outputs:         make([]*walletrpc.CompactSaplingOutput, len(tx.shieldedOutputs)),
 		Actions:         make([]*walletrpc.CompactOrchardAction, len(tx.orchardActions)),

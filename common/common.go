@@ -691,6 +691,24 @@ func blockIngestorParallel(c *BlockCache) {
 				continue
 			}
 			tipHeight = int(ci.Blocks)
+			if latest := c.GetLatestHeight(); latest >= c.GetFirstHeight() {
+				shorterChain := tipHeight < latest && latest > c.GetFirstHeight()
+				sameHeightReorg := false
+				if tipHeight == latest && ci.BestBlockHash != "" {
+					if bestHash, decErr := hash32.Decode(ci.BestBlockHash); decErr == nil {
+						sameHeightReorg = bestHash != hash32.Reverse(c.GetLatestHash())
+					}
+				}
+				if shorterChain || sameHeightReorg {
+					Log.Info("REORG: dropping block ", latest, " ", displayHash(c.GetLatestHash()))
+					c.Reorg(latest)
+					if ingestorTreeCache != nil {
+						ingestorTreeCache.Reorg(latest)
+					}
+					tipHeight = -1
+					continue
+				}
+			}
 		}
 
 		if next > tipHeight {
@@ -751,6 +769,9 @@ func blockIngestorParallel(c *BlockCache) {
 				}
 				Log.Info("REORG: dropping block ", height-1, " ", displayHash(c.GetLatestHash()))
 				c.Reorg(height - 1)
+				if ingestorTreeCache != nil {
+					ingestorTreeCache.Reorg(height - 1)
+				}
 				break
 			}
 			if err := c.Add(height, block); err != nil {
@@ -910,6 +931,20 @@ func CanonicalPoolTypes(poolTypes []walletrpc.PoolType) []walletrpc.PoolType {
 	return r
 }
 
+// ValidatePoolTypes rejects PoolType_POOL_TYPE_INVALID and any numeric value
+// outside the defined PoolType enum with gRPC InvalidArgument.
+func ValidatePoolTypes(poolTypes []walletrpc.PoolType) error {
+	for _, p := range poolTypes {
+		if p == walletrpc.PoolType_POOL_TYPE_INVALID {
+			return status.Error(codes.InvalidArgument, "invalid pool type requested")
+		}
+		if _, known := walletrpc.PoolType_name[int32(p)]; !known {
+			return status.Errorf(codes.InvalidArgument, "unknown pool type %d requested", int32(p))
+		}
+	}
+	return nil
+}
+
 // FilterTxPool returns a new transaction that is a subset of the argument tx
 // (which is not modified), with only those parts that are requested by the
 // pool type argument. Returns nil if the tx ends up with no components.
@@ -979,12 +1014,21 @@ func filterBlockPool(vtx []*walletrpc.CompactTx, poolTypes []walletrpc.PoolType)
 // leaking one goroutine per cancelled stream.
 func GetBlockRange(ctx context.Context, cache *BlockCache, blockOut chan<- *walletrpc.CompactBlock, errOut chan<- error, span *walletrpc.BlockRange) {
 	span.PoolTypes = CanonicalPoolTypes(span.PoolTypes)
-	if slices.Contains(span.PoolTypes, walletrpc.PoolType_POOL_TYPE_INVALID) {
+	if err := ValidatePoolTypes(span.PoolTypes); err != nil {
 		select {
-		case errOut <- fmt.Errorf("GetBlockRange: invalid pool type requested"):
+		case errOut <- err:
 		case <-ctx.Done():
 		}
 		return
+	}
+	if slices.Contains(span.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
+		if _, supported := PQSupport(); !supported {
+			select {
+			case errOut <- status.Error(codes.Unimplemented, "GetBlockRange: post-quantum transparent pool is not supported by this server"):
+			case <-ctx.Done():
+			}
+			return
+		}
 	}
 	// Go over [start, end] inclusive
 	low := int(span.Start.Height)
