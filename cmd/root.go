@@ -405,6 +405,7 @@ func startServer(opts *common.Options) error {
 		lengthsName, blocksName := common.DbFileNames(dbPath, chainName)
 		os.Remove(lengthsName)
 		os.Remove(blocksName)
+		os.Remove(common.DbVersionFileName(dbPath, chainName))
 	} else {
 		syncFromHeight := opts.SyncFromHeight
 		if opts.Redownload {

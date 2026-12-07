@@ -5,13 +5,17 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/sirupsen/logrus"
 	"github.com/zcash/lightwalletd/pqaddress"
 )
 
@@ -53,15 +57,12 @@ func TestProbePQSupport(t *testing.T) {
 			[]string{pqaddress.Encode(pqaddress.HRPMainnet, zero)}},
 		{"testnet", "test", pqaddress.HRPTestnet, pqaddress.HRPTestnet, true,
 			[]string{pqaddress.Encode(pqaddress.HRPTestnet, zero)}},
-		// Zakura and Zebra report Regtest as "test".
-		{"regtest as test", "test", pqaddress.HRPRegtest, pqaddress.HRPRegtest, true,
-			[]string{pqaddress.Encode(pqaddress.HRPTestnet, zero), pqaddress.Encode(pqaddress.HRPRegtest, zero)}},
 		{"regtest", "regtest", pqaddress.HRPRegtest, pqaddress.HRPRegtest, true,
 			[]string{pqaddress.Encode(pqaddress.HRPRegtest, zero)}},
 		{"unsupported mainnet", "main", "", pqaddress.HRPMainnet, false,
 			[]string{pqaddress.Encode(pqaddress.HRPMainnet, zero)}},
 		{"unsupported test", "test", "", pqaddress.HRPTestnet, false,
-			[]string{pqaddress.Encode(pqaddress.HRPTestnet, zero), pqaddress.Encode(pqaddress.HRPRegtest, zero)}},
+			[]string{pqaddress.Encode(pqaddress.HRPTestnet, zero)}},
 	} {
 		SetPQSupport("", !tc.wantSupported)
 		var asked []string
@@ -107,5 +108,87 @@ func TestDarksideResetReportsPQSupport(t *testing.T) {
 	}
 	if hrp, supported := PQSupport(); hrp != pqaddress.HRPRegtest || !supported {
 		t.Errorf("PQSupport() = %q, %v after DarksideReset", hrp, supported)
+	}
+}
+
+// sharedProbeAddresses returns the zero-commitment PQ address of each
+// network from Common's shared vector file, keyed by chain name.
+func sharedProbeAddresses(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile("../pqaddress/testdata/pq_ua_lookup_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Probe map[string]string `json:"probe"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Probe) != 3 {
+		t.Fatalf("shared vectors hold %d probe addresses, want 3", len(v.Probe))
+	}
+	return v.Probe
+}
+
+// indexer-testing-25: with exact chain names (zcashlabs/lightwalletd#2), the
+// probe asks one prefix per chain: the chain's own.
+func TestProbePQSupportAsksOnePrefixPerChain(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	probe := sharedProbeAddresses(t)
+	for _, chain := range []string{"main", "test", "regtest"} {
+		var asked []string
+		// The node supports no PQ address, so the probe tries every prefix
+		// it would accept.
+		RawRequest = pqProbeStub("", &asked)
+		if err := ProbePQSupport(context.Background(), chain); err != nil {
+			t.Fatalf("%s: ProbePQSupport failed: %v", chain, err)
+		}
+		if want := []string{probe[chain]}; !reflect.DeepEqual(asked, want) {
+			t.Errorf("chain %q probed %v, want only %v", chain, asked, want)
+		}
+	}
+}
+
+// indexer-testing-26: a node that lacks PQ support and a node that rejected
+// the probe address give different reasons, so the log keeps the JSON-RPC
+// error code and message of the probe.
+func TestProbePQSupportLogsTheNodesAnswer(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	saved := Log
+	defer func() { Log = saved }()
+	probeLogs := func(code btcjson.RPCErrorCode, message string) string {
+		t.Helper()
+		var buf bytes.Buffer
+		logger := logrus.New()
+		logger.SetOutput(&buf)
+		logger.SetLevel(logrus.TraceLevel)
+		logger.SetFormatter(&logrus.TextFormatter{DisableTimestamp: true})
+		Log = logger.WithField("app", "test")
+		RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+			return nil, &btcjson.RPCError{Code: code, Message: message}
+		}
+		if err := ProbePQSupport(context.Background(), "main"); err != nil {
+			t.Fatalf("ProbePQSupport failed: %v", err)
+		}
+		if _, supported := PQSupport(); supported {
+			t.Fatalf("a node that answers %d reports PQ support", code)
+		}
+		return buf.String()
+	}
+	missing := probeLogs(btcjson.ErrRPCMethodNotFound.Code, "Method not found")
+	rejected := probeLogs(btcjson.ErrRPCInvalidAddressOrKey, "Invalid address")
+	for _, tc := range []struct{ logs, code, message string }{
+		{missing, "-32601", "Method not found"},
+		{rejected, "-5", "Invalid address"},
+	} {
+		if !strings.Contains(tc.logs, tc.code) || !strings.Contains(tc.logs, tc.message) {
+			t.Errorf("a probe answered %s %q logged %q, want the code and the message", tc.code, tc.message, tc.logs)
+		}
+	}
+	if missing == rejected {
+		t.Errorf("both answers logged %q", missing)
 	}
 }

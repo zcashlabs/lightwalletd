@@ -46,13 +46,9 @@ func SetPQSupport(hrp string, supported bool) {
 	pqSupport.supported = supported
 }
 
-// pqProbeHRPs returns the HRPs to probe on chain, the getblockchaininfo chain
-// name. Zakura and Zebra report Regtest as "test", so a "test" node may be
-// either Testnet (or another test network) or Regtest.
+// pqProbeHRPs returns the HRP to probe on chain, the getblockchaininfo chain
+// name (with Regtest resolved by genesis block).
 func pqProbeHRPs(chain string) []string {
-	if chain == "test" {
-		return []string{pqaddress.HRPTestnet, pqaddress.HRPRegtest}
-	}
 	return []string{pqaddress.HRPForChain(chain)}
 }
 
@@ -78,6 +74,9 @@ func ProbePQSupport(ctx context.Context, chain string) error {
 		var rpcErr *btcjson.RPCError
 		if !errors.As(err, &rpcErr) {
 			return err
+		}
+		if Log != nil {
+			Log.Debugf("PQ address support probe for %s rejected by node (code %d): %s", hrp, rpcErr.Code, rpcErr.Message)
 		}
 	}
 	SetPQSupport(hrps[0], false)
