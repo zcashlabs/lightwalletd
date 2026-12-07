@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/sirupsen/logrus"
 	"github.com/zcash/lightwalletd/common"
+	"github.com/zcash/lightwalletd/parser"
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -2072,5 +2074,91 @@ func TestGetMempoolTxCanonicalizesPoolTypes(t *testing.T) {
 	}
 	if len(req.PoolTypes) != 1 {
 		t.Fatalf("GetMempoolTx filtered against %d pool types, expected 1", len(req.PoolTypes))
+	}
+}
+
+type collectedBlockRange struct {
+	walletrpc.CompactTxStreamer_GetBlockRangeServer
+	blocks []*walletrpc.CompactBlock
+}
+
+func (c *collectedBlockRange) Context() context.Context { return context.Background() }
+
+func (c *collectedBlockRange) Send(b *walletrpc.CompactBlock) error {
+	c.blocks = append(c.blocks, b)
+	return nil
+}
+
+// indexer-testing-22: one block has one hash. The node reports the tip in
+// display order (byte-reversed), and every RPC returns the 32 bytes of
+// SHA-256d(header) in protocol order.
+func TestTipHashIsTheSameInEveryRPC(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	var blockHex string
+	if err := json.Unmarshal(blocks[0], &blockHex); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := hex.DecodeString(blockHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A version-4 header is 140 bytes, then the CompactSize fd 40 05 and the
+	// 1,344-byte Equihash solution.
+	if !bytes.Equal(raw[140:143], []byte{0xfd, 0x40, 0x05}) {
+		t.Fatalf("solution length bytes %x", raw[140:143])
+	}
+	first := sha256.Sum256(raw[:140+3+1344])
+	want := sha256.Sum256(first[:])
+	display := make([]byte, 32)
+	for i := range want {
+		display[i] = want[31-i]
+	}
+
+	block := parser.NewBlock()
+	if _, err := block.ParseFromSlice(raw); err != nil {
+		t.Fatal(err)
+	}
+	height := block.GetHeight()
+	cache := common.NewBlockCache(t.TempDir(), unitTestChain, height, 0)
+	defer cache.Close()
+	if err := cache.Add(height, block.ToCompact()); err != nil {
+		t.Fatal(err)
+	}
+	lwd, err := NewLwdStreamer(cache, nil, "main", false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	common.RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
+		if method != "getblockchaininfo" {
+			testT.Fatal("unexpected method", method)
+		}
+		return json.Marshal(map[string]any{"blocks": height, "bestblockhash": hex.EncodeToString(display)})
+	}
+
+	latest, err := lwd.GetLatestBlock(context.Background(), &walletrpc.ChainSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unary, err := lwd.GetBlock(context.Background(), &walletrpc.BlockID{Height: uint64(height)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := &collectedBlockRange{}
+	span := &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: uint64(height)}, End: &walletrpc.BlockID{Height: uint64(height)}}
+	if err := lwd.GetBlockRange(span, stream); err != nil || len(stream.blocks) != 1 {
+		t.Fatalf("GetBlockRange: %v, %d blocks", err, len(stream.blocks))
+	}
+	if latest.Height != uint64(height) {
+		t.Errorf("GetLatestBlock height %d, want %d", latest.Height, height)
+	}
+	for name, got := range map[string][]byte{
+		"GetLatestBlock": latest.Hash,
+		"GetBlock":       unary.Hash,
+		"GetBlockRange":  stream.blocks[0].Hash,
+	} {
+		if !bytes.Equal(got, want[:]) {
+			t.Errorf("%s hash %x, want %x", name, got, want)
+		}
 	}
 }

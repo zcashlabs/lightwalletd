@@ -14,12 +14,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/zcash/lightwalletd/common"
+	"github.com/zcash/lightwalletd/pqaddress"
 	"github.com/zcash/lightwalletd/walletrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -49,8 +51,32 @@ type transparentRangeRPCStep struct {
 // HTTP adapter and gRPC service; it does not run a live reorg or wallet.
 // Tests remain sequential because common.RawRequest is a package global.
 func TestTransparentTransactionRangeChainChange(t *testing.T) {
+	const address = "t1234567890123456789012345678901234"
+	checkTransparentRangeChainChange(t, address, address)
+}
+
+// indexer-testing-21: equivalent address strings give equal behaviour. A PQ
+// address, its uppercase form and its form with an expiry item get the same
+// codes and streamed prefixes as the t-address, and the node sees the
+// canonical string.
+func TestTransparentTransactionRangeChainChangePQAddress(t *testing.T) {
+	common.SetPQSupport(pqaddress.HRPRegtest, true)
+	t.Cleanup(func() { common.SetPQSupport("", false) })
+	for name, address := range map[string]string{
+		"canonical":   pqAddrRegtest,
+		"uppercase":   strings.ToUpper(pqAddrRegtest),
+		"expiry item": pqAddrRegtestExpiry,
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkTransparentRangeChainChange(t, address, pqAddrRegtest)
+		})
+	}
+}
+
+// checkTransparentRangeChainChange runs the chain-change table for the
+// address a client requests; forwarded is the address the node must see.
+func checkTransparentRangeChainChange(t *testing.T, requested, forwarded string) {
 	const (
-		address   = "t1234567890123456789012345678901234"
 		start     = uint64(419200)
 		end       = uint64(419210)
 		firstTxid = "1234000000000000000000000000000000000000000000000000000000000000"
@@ -135,7 +161,7 @@ func TestTransparentTransactionRangeChainChange(t *testing.T) {
 						}
 						steps = append(steps, txStep)
 					}
-					verifyBackend := transparentRangeBackend(t, address, tc.start, concreteEnd, steps)
+					verifyBackend := transparentRangeBackend(t, forwarded, tc.start, concreteEnd, steps)
 					client := transparentRangeGRPCClient(t)
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
@@ -143,7 +169,7 @@ func TestTransparentTransactionRangeChainChange(t *testing.T) {
 					if !tc.omitEnd {
 						span.End = &walletrpc.BlockID{Height: tc.end}
 					}
-					filter := &walletrpc.TransparentAddressBlockFilter{Address: address, Range: span}
+					filter := &walletrpc.TransparentAddressBlockFilter{Address: requested, Range: span}
 					var stream interface {
 						Recv() (*walletrpc.RawTransaction, error)
 					}
