@@ -6,6 +6,7 @@ package pqaddress
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -419,4 +420,102 @@ func isValidPaymentUA(s, network string) bool {
 		}
 	}
 	return true
+}
+
+var allHRPs = []string{HRPMainnet, HRPTestnet, HRPRegtest}
+
+// bip350Charset is the Bech32 data-part alphabet of BIP 173 and BIP 350.
+const bip350Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+// sharedCanonical returns the canonical string of the eligible shared vector
+// case name on each network, keyed by human-readable part.
+func sharedCanonical(t *testing.T, v lookupVectors, name string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, c := range v.Cases {
+		if c.Name == name && c.LookupEligible {
+			out[vectorHRP[c.Network]] = c.Canonical
+		}
+	}
+	if len(out) != len(allHRPs) {
+		t.Fatalf("shared vectors hold %s on %d networks, want %d", name, len(out), len(allHRPs))
+	}
+	return out
+}
+
+// indexer-testing-1: the Bech32m checksum (BIP 350) detects every
+// substitution of one character in a string shorter than 1,023 characters,
+// so each substituted canonical address must fail with ErrInvalid.
+func TestDecodeRejectsEverySingleSubstitution(t *testing.T) {
+	tried := 0
+	for hrp, s := range sharedCanonical(t, loadLookupVectors(t), "pq_only") {
+		// Paired control: the unchanged string decodes on its network.
+		if got, _, err := Decode(s); err != nil || got != hrp {
+			t.Fatalf("control: Decode(%q) = %q, %v", s, got, err)
+		}
+		dataStart := len(hrp) + 1
+		if s[:dataStart] != hrp+"1" {
+			t.Fatalf("%q does not start with %q", s, hrp+"1")
+		}
+		for i := dataStart; i < len(s); i++ {
+			for _, c := range []byte(bip350Charset) {
+				if c == s[i] {
+					continue
+				}
+				mutated := s[:i] + string(c) + s[i+1:]
+				tried++
+				if _, _, err := Decode(mutated); !errors.Is(err, ErrInvalid) {
+					t.Errorf("Decode(%q) (position %d) = %v, want ErrInvalid", mutated, i, err)
+				}
+			}
+		}
+	}
+	// Each canonical string has 88 data characters (91, 95 and 98 characters
+	// in all), and each character has 31 substitutes.
+	if tried != 3*88*31 {
+		t.Fatalf("tried %d substitutions, want %d", tried, 3*88*31)
+	}
+}
+
+// indexer-testing-5: testdata/SHA256SUMS names the Common commit the lookup
+// vectors come from and pins the file's SHA-256. A resync from Common updates
+// both lines.
+func TestLookupVectorsMatchPinnedCommonFile(t *testing.T) {
+	const (
+		vectorFile = "pq_ua_lookup_vectors.json"
+		commonPath = "crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json"
+	)
+	sums, err := os.ReadFile("testdata/SHA256SUMS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source []string
+	pinned := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
+		if rest, ok := strings.CutPrefix(line, "# source: "); ok {
+			source = strings.Fields(rest)
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		sum, name, ok := strings.Cut(line, "  ")
+		if !ok {
+			t.Fatalf("malformed SHA256SUMS line %q", line)
+		}
+		pinned[name] = sum
+	}
+	if len(source) != 3 || source[0] != "zakura-core/common" || source[2] != commonPath {
+		t.Errorf("source line %q, want \"zakura-core/common <commit> %s\"", source, commonPath)
+	} else if commit, err := hex.DecodeString(source[1]); err != nil || len(commit) != 20 {
+		t.Errorf("source commit %q is not a full commit hash", source[1])
+	}
+	data, err := os.ReadFile("testdata/" + vectorFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if got, want := hex.EncodeToString(sum[:]), pinned[vectorFile]; got != want {
+		t.Errorf("SHA-256 of %s = %s, SHA256SUMS records %q", vectorFile, got, want)
+	}
 }
