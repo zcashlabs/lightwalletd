@@ -153,12 +153,12 @@ message CompactPqTxOut {
     // The value of the output, in zatoshis.
     uint64 value = 1;
 
-    // The output format. In format 0, the commitment is the SHA-256 hash of
-    // the committed script.
+    // The output format. In format 0, the commitment is the BLAKE2b-256 hash
+    // of the committed script, personalized with "ZcashIP273Script".
     uint32 format = 2;
 
     // The signature scheme within the output format. Format 0 defines scheme
-    // 1, Bonsai.
+    // 1, Bonsai (ZPQ-B2SB-160).
     uint32 scheme = 3;
 
     // The commitment to the script that a spend must reveal and satisfy: 32

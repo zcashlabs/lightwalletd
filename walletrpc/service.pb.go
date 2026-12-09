@@ -969,8 +969,9 @@ func (x *StandardFee) GetEstimatorVersion() uint32 {
 // A PQ address is a ZIP 316 Revision 2 Unified Address with the
 // human-readable part `tu` on Mainnet, `turegtest` on Regtest and `tutest`
 // on other test networks. Its only data item is one PQ receiver: typecode
-// 0x04 (provisional), whose 32 bytes are the commitment of a format 0,
-// scheme 1 (Bonsai) output. A Unified Address with any other data item,
+// 0x04 (provisional), whose 33 bytes are a 1-byte signature scheme followed
+// by the 32-byte commitment of a format 0 output. A Unified Address with any
+// other data item,
 // including a second receiver of any type, is not a PQ address. Metadata
 // items follow ZIP 316: Address Expiry (0xE0, 0xE1) is accepted and does not
 // affect the lookup, because an expired address can still hold coins; any
@@ -1401,11 +1402,11 @@ func (x *SubtreeRoot) GetCompletingBlockHeight() uint64 {
 // legacy `scriptPubKey`.
 type PqOutputData struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// One-byte output format (`0` for format 0: SHA-256 commitment).
+	// One-byte output format (`0` for format 0: BLAKE2b-256 commitment personalized with "ZcashIP273Script").
 	Format uint32 `protobuf:"varint,1,opt,name=format,proto3" json:"format,omitempty"`
-	// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-SHA2-160).
+	// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
 	Scheme uint32 `protobuf:"varint,2,opt,name=scheme,proto3" json:"scheme,omitempty"`
-	// Commitment to the spending script body (32-byte SHA-256 hash for format 0).
+	// Commitment to the spending script body (32-byte BLAKE2b-256 hash personalized with "ZcashIP273Script" for format 0).
 	Commitment    []byte `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

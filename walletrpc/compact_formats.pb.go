@@ -495,11 +495,11 @@ type CompactPqTxOut struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The value of the output, in zatoshis.
 	Value uint64 `protobuf:"varint,1,opt,name=value,proto3" json:"value,omitempty"`
-	// The output format. In format 0, the commitment is the SHA-256 hash of
-	// the committed script.
+	// The output format. In format 0, the commitment is the BLAKE2b-256 hash
+	// of the committed script, personalized with "ZcashIP273Script".
 	Format uint32 `protobuf:"varint,2,opt,name=format,proto3" json:"format,omitempty"`
 	// The signature scheme within the output format. Format 0 defines scheme
-	// 1, Bonsai.
+	// 1, Bonsai (ZPQ-B2SB-160).
 	Scheme uint32 `protobuf:"varint,3,opt,name=scheme,proto3" json:"scheme,omitempty"`
 	// The commitment to the script that a spend must reveal and satisfy: 32
 	// bytes in format 0.
