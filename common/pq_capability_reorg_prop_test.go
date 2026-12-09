@@ -518,7 +518,6 @@ func TestCap4UnknownPoolTypeRejected(t *testing.T) {
 func TestCap2GetBlockRangeRejectsPQTransparentWhenUnsupported(t *testing.T) {
 	testT = t
 	defer resetGlobals()
-	SetPQSupport(pqaddress.HRPMainnet, false)
 
 	dir := t.TempDir()
 	cache := NewBlockCache(dir, "unittestnet", 1, -1)
@@ -526,6 +525,12 @@ func TestCap2GetBlockRangeRejectsPQTransparentWhenUnsupported(t *testing.T) {
 	if err := cache.Add(1, makeSyntheticBlock(1, 0x01, nil)); err != nil {
 		t.Fatal(err)
 	}
+
+	// Compact PQ support is independent of address-indexed PQ support:
+	// when PqCompactSupport is false, PQ_TRANSPARENT must fail with Unimplemented
+	// even if PqTransparentSupport is true.
+	SetPQSupport(pqaddress.HRPMainnet, true)
+	SetPQCompactSupport(false)
 
 	blockOut := make(chan *walletrpc.CompactBlock, 2)
 	errOut := make(chan error, 1)
@@ -536,7 +541,42 @@ func TestCap2GetBlockRangeRejectsPQTransparentWhenUnsupported(t *testing.T) {
 	})
 	err := <-errOut
 	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("expected codes.Unimplemented when PQSupport is false, got err=%v (code=%v)", err, status.Code(err))
+		t.Fatalf("expected codes.Unimplemented when PQCompactSupport is false, got err=%v (code=%v)", err, status.Code(err))
+	}
+
+	// Invalid/unknown pool types still take precedence over Unimplemented.
+	for _, pools := range [][]walletrpc.PoolType{
+		{walletrpc.PoolType_PQ_TRANSPARENT, walletrpc.PoolType_POOL_TYPE_INVALID},
+		{walletrpc.PoolType_PQ_TRANSPARENT, walletrpc.PoolType(99)},
+	} {
+		blockOut = make(chan *walletrpc.CompactBlock, 2)
+		errOut = make(chan error, 1)
+		GetBlockRange(context.Background(), cache, blockOut, errOut, &walletrpc.BlockRange{
+			Start:     &walletrpc.BlockID{Height: 1},
+			End:       &walletrpc.BlockID{Height: 1},
+			PoolTypes: pools,
+		})
+		if err := <-errOut; status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("pools=%v: expected codes.InvalidArgument, got err=%v (code=%v)", pools, err, status.Code(err))
+		}
+	}
+
+	// Conversely, when PqCompactSupport is true and PqTransparentSupport is false,
+	// GetBlockRange with PQ_TRANSPARENT must succeed.
+	SetPQSupport(pqaddress.HRPMainnet, false)
+	SetPQCompactSupport(true)
+	blockOut = make(chan *walletrpc.CompactBlock, 2)
+	errOut = make(chan error, 1)
+	GetBlockRange(context.Background(), cache, blockOut, errOut, &walletrpc.BlockRange{
+		Start:     &walletrpc.BlockID{Height: 1},
+		End:       &walletrpc.BlockID{Height: 1},
+		PoolTypes: []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT},
+	})
+	if err := <-errOut; err != nil {
+		t.Fatalf("expected GetBlockRange with PQ_TRANSPARENT to succeed when PQCompactSupport is true, got %v", err)
+	}
+	if len(blockOut) != 1 {
+		t.Fatalf("expected 1 compact block, got %d", len(blockOut))
 	}
 }
 

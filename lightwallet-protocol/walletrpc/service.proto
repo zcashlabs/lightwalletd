@@ -20,13 +20,14 @@ enum PoolType {
     // data, not a separate chain value pool. `TRANSPARENT` does not select PQ
     // data, and `PQ_TRANSPARENT` does not select `vin` or `vout`.
     //
-    // A server that does not serve PQ transparent data MUST reject a
+    // A server whose `LightdInfo.pqCompactSupport` is false MUST reject a
     // `GetBlockRange` or `GetMempoolTx` request that names `PQ_TRANSPARENT`
-    // with an error, rather than return `CompactTx` values without PQ data.
-    // `GetBlockRangeNullifiers` returns no transparent data, so it ignores
-    // `PQ_TRANSPARENT` instead; see that method. Servers that predate this
-    // value may not know it and may return no data for it, so clients MUST
-    // check `LightdInfo.lightwalletProtocolVersion` before they name it.
+    // with `UNIMPLEMENTED`, rather than return `CompactTx` values without PQ
+    // data. `GetBlockRangeNullifiers` returns no transparent data, so it
+    // ignores `PQ_TRANSPARENT` instead; see that method. Servers that predate
+    // this value may ignore it and return no data for it, so clients MUST
+    // check `LightdInfo.pqCompactSupport` before trusting a `PQ_TRANSPARENT`
+    // scan.
     PQ_TRANSPARENT = 5;
 }
 
@@ -48,8 +49,9 @@ message BlockID {
 // returned to include only data relevant to the requested pool types. Clients MUST
 // verify that the version of the server they are connected to are capable
 // of returning pruned and/or transparent data before setting `poolTypes`
-// to a non-empty value, and that it serves `PQ_TRANSPARENT` before naming it:
-// a server that does not know a pool type may return no data for it.
+// to a non-empty value, and that `LightdInfo.pqCompactSupport` is true before
+// naming `PQ_TRANSPARENT`: a server that does not know a pool type may return
+// no data for it.
 message BlockRange {
     BlockID start = 1;
     BlockID end = 2;
@@ -130,10 +132,14 @@ message LightdInfo {
     string upgradeName = 16;            // name of next pending network upgrade, empty if none scheduled
     uint64 upgradeHeight = 17;          // height of next pending upgrade, zero if none is scheduled
     string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
-    // ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
     // True when this server's transparent address RPCs accept post-quantum
     // transparent addresses and populate `GetAddressUtxosReply.pq`.
     bool pqTransparentSupport = 19;
+    // True when `GetBlock`, `GetBlockRange`, and `GetMempoolTx` extract and
+    // serve `CompactTx.pqVin` and `CompactTx.pqVout` for v7 transactions.
+    // Clients MUST verify `pqCompactSupport` is true before trusting a
+    // `PoolType.PQ_TRANSPARENT` scan as covering a block range.
+    bool pqCompactSupport = 20;
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that

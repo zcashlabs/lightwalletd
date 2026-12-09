@@ -39,13 +39,14 @@ const (
 	// data, not a separate chain value pool. `TRANSPARENT` does not select PQ
 	// data, and `PQ_TRANSPARENT` does not select `vin` or `vout`.
 	//
-	// A server that does not serve PQ transparent data MUST reject a
+	// A server whose `LightdInfo.pqCompactSupport` is false MUST reject a
 	// `GetBlockRange` or `GetMempoolTx` request that names `PQ_TRANSPARENT`
-	// with an error, rather than return `CompactTx` values without PQ data.
-	// `GetBlockRangeNullifiers` returns no transparent data, so it ignores
-	// `PQ_TRANSPARENT` instead; see that method. Servers that predate this
-	// value may not know it and may return no data for it, so clients MUST
-	// check `LightdInfo.lightwalletProtocolVersion` before they name it.
+	// with `UNIMPLEMENTED`, rather than return `CompactTx` values without PQ
+	// data. `GetBlockRangeNullifiers` returns no transparent data, so it
+	// ignores `PQ_TRANSPARENT` instead; see that method. Servers that predate
+	// this value may ignore it and return no data for it, so clients MUST
+	// check `LightdInfo.pqCompactSupport` before trusting a `PQ_TRANSPARENT`
+	// scan.
 	PoolType_PQ_TRANSPARENT PoolType = 5
 )
 
@@ -210,8 +211,9 @@ func (x *BlockID) GetHash() []byte {
 // returned to include only data relevant to the requested pool types. Clients MUST
 // verify that the version of the server they are connected to are capable
 // of returning pruned and/or transparent data before setting `poolTypes`
-// to a non-empty value, and that it serves `PQ_TRANSPARENT` before naming it:
-// a server that does not know a pool type may return no data for it.
+// to a non-empty value, and that `LightdInfo.pqCompactSupport` is true before
+// naming `PQ_TRANSPARENT`: a server that does not know a pool type may return
+// no data for it.
 type BlockRange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Start         *BlockID               `protobuf:"bytes,1,opt,name=start,proto3" json:"start,omitempty"`
@@ -563,12 +565,16 @@ type LightdInfo struct {
 	UpgradeName                string                 `protobuf:"bytes,16,opt,name=upgradeName,proto3" json:"upgradeName,omitempty"`                               // name of next pending network upgrade, empty if none scheduled
 	UpgradeHeight              uint64                 `protobuf:"varint,17,opt,name=upgradeHeight,proto3" json:"upgradeHeight,omitempty"`                          // height of next pending upgrade, zero if none is scheduled
 	LightwalletProtocolVersion string                 `protobuf:"bytes,18,opt,name=lightwalletProtocolVersion,proto3" json:"lightwalletProtocolVersion,omitempty"` // version of https://github.com/zcash/lightwallet-protocol served by this server
-	// ztreamer / Bonsai extension, not yet in upstream lightwallet-protocol.
 	// True when this server's transparent address RPCs accept post-quantum
 	// transparent addresses and populate `GetAddressUtxosReply.pq`.
 	PqTransparentSupport bool `protobuf:"varint,19,opt,name=pqTransparentSupport,proto3" json:"pqTransparentSupport,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// True when `GetBlock`, `GetBlockRange`, and `GetMempoolTx` extract and
+	// serve `CompactTx.pqVin` and `CompactTx.pqVout` for v7 transactions.
+	// Clients MUST verify `pqCompactSupport` is true before trusting a
+	// `PoolType.PQ_TRANSPARENT` scan as covering a block range.
+	PqCompactSupport bool `protobuf:"varint,20,opt,name=pqCompactSupport,proto3" json:"pqCompactSupport,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *LightdInfo) Reset() {
@@ -730,6 +736,13 @@ func (x *LightdInfo) GetLightwalletProtocolVersion() string {
 func (x *LightdInfo) GetPqTransparentSupport() bool {
 	if x != nil {
 		return x.PqTransparentSupport
+	}
+	return false
+}
+
+func (x *LightdInfo) GetPqCompactSupport() bool {
+	if x != nil {
+		return x.PqCompactSupport
 	}
 	return false
 }
@@ -1697,7 +1710,7 @@ const file_service_proto_rawDesc = "" +
 	"\terrorCode\x18\x01 \x01(\x05R\terrorCode\x12\"\n" +
 	"\ferrorMessage\x18\x02 \x01(\tR\ferrorMessage\"\v\n" +
 	"\tChainSpec\"\a\n" +
-	"\x05Empty\"\xda\x05\n" +
+	"\x05Empty\"\x86\x06\n" +
 	"\n" +
 	"LightdInfo\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x16\n" +
@@ -1719,7 +1732,8 @@ const file_service_proto_rawDesc = "" +
 	"\vupgradeName\x18\x10 \x01(\tR\vupgradeName\x12$\n" +
 	"\rupgradeHeight\x18\x11 \x01(\x04R\rupgradeHeight\x12>\n" +
 	"\x1alightwalletProtocolVersion\x18\x12 \x01(\tR\x1alightwalletProtocolVersion\x122\n" +
-	"\x14pqTransparentSupport\x18\x13 \x01(\bR\x14pqTransparentSupport\"r\n" +
+	"\x14pqTransparentSupport\x18\x13 \x01(\bR\x14pqTransparentSupport\x12*\n" +
+	"\x10pqCompactSupport\x18\x14 \x01(\bR\x10pqCompactSupport\"r\n" +
 	"\x1dTransparentAddressBlockFilter\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x127\n" +
 	"\x05range\x18\x02 \x01(\v2!.cash.z.wallet.sdk.rpc.BlockRangeR\x05range\"*\n" +

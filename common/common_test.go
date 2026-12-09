@@ -131,6 +131,7 @@ func resetGlobals() {
 	g_refreshing = false
 	g_generation = 0
 	SetPQSupport("", false)
+	SetPQCompactSupport(true)
 }
 
 // ------------------------------------------ GetLightdInfo()
@@ -231,8 +232,11 @@ func TestGetLightdInfo(t *testing.T) {
 	if getLightdInfo.LightwalletProtocolVersion != LightwalletProtocolVersion {
 		t.Error("unexpected LightwalletProtocolVersion", getLightdInfo.LightwalletProtocolVersion)
 	}
-	if getLightdInfo.LightwalletProtocolVersion == "" {
-		t.Error("LightwalletProtocolVersion must not be empty")
+	if getLightdInfo.LightwalletProtocolVersion != "v0.7.0-pq.1" {
+		t.Error("unexpected LightwalletProtocolVersion value", getLightdInfo.LightwalletProtocolVersion)
+	}
+	if !getLightdInfo.PqCompactSupport {
+		t.Error("expected PqCompactSupport to default to true")
 	}
 	// If more than one network upgrade is pending, the closest
 	// (next) should be reported.
