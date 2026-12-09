@@ -102,26 +102,61 @@ func NewDarksideStreamer(cache *common.BlockCache) (walletrpc.DarksideStreamerSe
 // since a request can check up to 10,000 addresses.
 var taddrRegexp = regexp.MustCompile(`\At[a-zA-Z0-9]{34}\z`)
 
+// pqBonsaiScheme is the ZIP 274 format-0 signature scheme byte (1) probed at
+// startup by common.ProbePQSupport. Any other 1-byte format-0 scheme is still
+// syntactically valid under ZIP 273; if the backing node does not index it and
+// rejects the lookup, lightwalletd returns Unimplemented rather than
+// InvalidArgument.
+const pqBonsaiScheme uint8 = 1
+
 // parseAddress validates addr's syntax and network, returning its canonical
-// form (a t-address unchanged, or the lowercase metadata-free PQ string) and
-// whether it is a PQ address. It does not check whether the node supports PQ
-// addresses so batch callers can validate every address before checking
-// capability support.
-func parseAddress(addr string) (string, bool, error) {
+// form (a t-address unchanged, or the lowercase metadata-free PQ string),
+// whether it is a PQ address, and its decoded PQ lock (zero for t-addresses).
+// It does not check whether the node supports PQ addresses so batch callers
+// can validate every address before checking capability support.
+func parseAddress(addr string) (string, bool, pqaddress.Lock, error) {
 	if taddrRegexp.MatchString(addr) {
-		return addr, false, nil
+		return addr, false, pqaddress.Lock{}, nil
 	}
 	hrp, _ := common.PQSupport()
 	lock, err := pqaddress.Parse(addr, hrp)
 	if err != nil {
 		var wrong *pqaddress.WrongNetworkError
 		if errors.As(err, &wrong) {
-			return "", false, status.Errorf(codes.InvalidArgument, "checkAddress: %q: %s", addr, err)
+			return "", false, pqaddress.Lock{}, status.Errorf(codes.InvalidArgument, "checkAddress: %q: %s", addr, err)
 		}
-		return "", false, status.Errorf(codes.InvalidArgument,
+		return "", false, pqaddress.Lock{}, status.Errorf(codes.InvalidArgument,
 			"checkAddress: %q is not a t-address or a PQ address", addr)
 	}
-	return pqaddress.Encode(hrp, lock), true, nil
+	return pqaddress.Encode(hrp, lock), true, lock, nil
+}
+
+// backendRejectedUnsupportedPQScheme reports whether rpcErr indicates that the
+// backing node rejected a syntactically valid PQ lookup address whose format-0
+// scheme it does not index.
+func backendRejectedUnsupportedPQScheme(rpcErr error, hasLegacy bool, unknownSchemeAddrs []string) bool {
+	if len(unknownSchemeAddrs) == 0 || rpcErr == nil {
+		return false
+	}
+	var jsonErr *btcjson.RPCError
+	isAddrReject := errors.As(rpcErr, &jsonErr) && jsonErr.Code == btcjson.ErrRPCInvalidAddressOrKey
+	msg := rpcErr.Error()
+	lowerMsg := strings.ToLower(msg)
+	if !isAddrReject && !strings.Contains(msg, "Invalid address") && !strings.Contains(lowerMsg, "unsupported") {
+		return false
+	}
+	if !hasLegacy {
+		return true
+	}
+	if strings.Contains(lowerMsg, "scheme") || strings.Contains(lowerMsg, "unsupported") {
+		return true
+	}
+	for _, a := range unknownSchemeAddrs {
+		if strings.Contains(msg, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkAddress returns addr in the form to send to the node: a t-address
@@ -133,7 +168,7 @@ func parseAddress(addr string) (string, bool, error) {
 // an invalid address, and Unimplemented for a valid PQ address when the node
 // does not support PQ addresses.
 func checkAddress(addr string) (string, error) {
-	canonical, isPQ, err := parseAddress(addr)
+	canonical, isPQ, _, err := parseAddress(addr)
 	if err != nil {
 		return "", err
 	}
@@ -197,10 +232,20 @@ const maxTaddrTxBlockSpan = 10_000_000
 // have the given transparent address (taddr) as either an input or output.
 func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.TransparentAddressBlockFilter, resp walletrpc.CompactTxStreamer_GetTaddressTransactionsServer) error {
 	common.Log.Debugf("gRPC GetTaddressTransactions(%+v)\n", addressBlockFilter)
-	address, err := checkAddress(addressBlockFilter.Address)
+	address, isPQ, lock, err := parseAddress(addressBlockFilter.Address)
 	if err != nil {
 		// This returns a gRPC-compatible error.
 		return err
+	}
+	if isPQ {
+		if _, supported := common.PQSupport(); !supported {
+			return status.Errorf(codes.Unimplemented,
+				"checkAddress: %q: the node does not support PQ addresses", addressBlockFilter.Address)
+		}
+	}
+	var unknownSchemeAddrs []string
+	if isPQ && lock.Scheme != pqBonsaiScheme {
+		unknownSchemeAddrs = []string{address}
 	}
 
 	if addressBlockFilter.Range == nil {
@@ -267,6 +312,10 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 
 	// For some reason, the error responses are not JSON
 	if rpcErr != nil {
+		if backendRejectedUnsupportedPQScheme(rpcErr, !isPQ, unknownSchemeAddrs) {
+			return status.Errorf(codes.Unimplemented,
+				"GetTaddressTransactions: PQ scheme %d is not indexed by this server: %s", lock.Scheme, rpcErr.Error())
+		}
 		return status.Errorf(codes.InvalidArgument,
 			"GetTaddressTransactions: getaddresstxids failed, error: %s", rpcErr.Error())
 	}
@@ -814,19 +863,26 @@ func getTaddressBalanceZcashdRpc(ctx context.Context, addressList []string) (*wa
 	addresses := make([]string, 0)
 	seen := make(map[string]struct{})
 	sawPQ := false
+	hasLegacy := false
+	var unknownSchemeAddrs []string
 	for _, addr := range addressList {
-		canonical, isPQ, err := parseAddress(addr)
+		canonical, isPQ, lock, err := parseAddress(addr)
 		if err != nil {
 			return nil, err
 		}
 		if isPQ {
 			sawPQ = true
+		} else {
+			hasLegacy = true
 		}
 		if _, dup := seen[canonical]; dup {
 			continue
 		}
 		seen[canonical] = struct{}{}
 		addresses = append(addresses, canonical)
+		if isPQ && lock.Scheme != pqBonsaiScheme {
+			unknownSchemeAddrs = append(unknownSchemeAddrs, canonical)
+		}
 	}
 	if sawPQ {
 		if _, supported := common.PQSupport(); !supported {
@@ -846,6 +902,10 @@ func getTaddressBalanceZcashdRpc(ctx context.Context, addressList []string) (*wa
 
 	result, rpcErr := common.RawRequest(ctx, "getaddressbalance", params)
 	if rpcErr != nil {
+		if backendRejectedUnsupportedPQScheme(rpcErr, hasLegacy, unknownSchemeAddrs) {
+			return nil, status.Errorf(codes.Unimplemented,
+				"getTaddressBalanceZcashdRpc: PQ scheme is not indexed by this server: %s", rpcErr.Error())
+		}
 		code := codes.Unknown
 		switch {
 		case strings.Contains(rpcErr.Error(), "Invalid address"):
@@ -902,7 +962,7 @@ func (s *lwdStreamer) GetTaddressBalanceStream(addresses walletrpc.CompactTxStre
 		// Defer PQ capability enforcement to getTaddressBalanceZcashdRpc so
 		// malformed or wrong-network addresses always fail with InvalidArgument
 		// before Unimplemented (cap-7).
-		address, _, err := parseAddress(addr.Address)
+		address, _, _, err := parseAddress(addr.Address)
 		if err != nil {
 			return err
 		}
@@ -981,7 +1041,7 @@ func (s *lwdStreamer) GetMempoolTx(exclude *walletrpc.GetMempoolTxRequest, resp 
 		return err
 	}
 	if slices.Contains(exclude.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
-		if _, supported := common.PQSupport(); !supported {
+		if !common.PQCompactSupport() {
 			return status.Error(codes.Unimplemented,
 				"GetMempoolTx: post-quantum transparent pool is not supported by this server")
 		}
@@ -1220,19 +1280,26 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 	addresses := make([]string, 0)
 	seen := make(map[string]struct{})
 	sawPQ := false
+	hasLegacy := false
+	var unknownSchemeAddrs []string
 	for _, a := range arg.Addresses {
-		canonical, isPQ, err := parseAddress(a)
+		canonical, isPQ, lock, err := parseAddress(a)
 		if err != nil {
 			return err
 		}
 		if isPQ {
 			sawPQ = true
+		} else {
+			hasLegacy = true
 		}
 		if _, dup := seen[canonical]; dup {
 			continue
 		}
 		seen[canonical] = struct{}{}
 		addresses = append(addresses, canonical)
+		if isPQ && lock.Scheme != pqBonsaiScheme {
+			unknownSchemeAddrs = append(unknownSchemeAddrs, canonical)
+		}
 	}
 	if sawPQ {
 		if _, supported := common.PQSupport(); !supported {
@@ -1253,6 +1320,10 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 	params := []json.RawMessage{param}
 	result, rpcErr := common.RawRequest(ctx, "getaddressutxos", params)
 	if rpcErr != nil {
+		if backendRejectedUnsupportedPQScheme(rpcErr, hasLegacy, unknownSchemeAddrs) {
+			return status.Errorf(codes.Unimplemented,
+				"getAddressUtxos: PQ scheme is not indexed by this server: %s", rpcErr.Error())
+		}
 		code := codes.Unknown
 		switch {
 		case strings.Contains(rpcErr.Error(), "Invalid address"):
@@ -1280,6 +1351,10 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 			break
 		}
 
+		if utxo.OutputIndex < 0 || utxo.OutputIndex > math.MaxInt32 {
+			return status.Errorf(codes.DataLoss,
+				"getAddressUtxos: output index %d out of int32 range", utxo.OutputIndex)
+		}
 		txidBigEndian, err := hex.DecodeString(utxo.Txid)
 		if err != nil {
 			return status.Errorf(codes.Internal,

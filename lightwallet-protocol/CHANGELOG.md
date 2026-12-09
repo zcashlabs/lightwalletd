@@ -5,6 +5,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this library adheres to Rust's notion of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.0-pq.1] - 2026-12-09
+
+### Added
+- `service.LightdInfo` has added field `pqCompactSupport` (20). It is true
+  when `GetBlock`, `GetBlockRange`, and `GetMempoolTx` extract and serve
+  `CompactTx.pqVin` and `CompactTx.pqVout` for v7 transactions. Clients must
+  check `pqCompactSupport` before trusting a `PoolType.PQ_TRANSPARENT` scan
+  as covering a block range.
+
+### Changed
+- Aligned `compact_formats.proto` and `service.proto` PQ comments with
+  ZIP 273: 33-byte `scheme || commitment` typecode `0x04` receiver payload,
+  `BLAKE2b-256("ZcashIP273Script", body)` format-0 commitment, and
+  `UNIMPLEMENTED` error code for `PQ_TRANSPARENT` when `pqCompactSupport` is
+  false.
+
 ## [v0.7.0-pq.0] - 2026-12-04
 
 This is a pre-release of the valargroup fork for the post-quantum transparent

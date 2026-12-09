@@ -926,7 +926,9 @@ func TestCap2MempoolTxRejectsPQTransparentAndUnknownPoolTypes(t *testing.T) {
 	defer resetGlobals()
 	lwd, cache := testsetup()
 	defer cache.Close()
-	common.SetPQSupport(pqaddress.HRPMainnet, false)
+	// Compact PQ gating follows PQCompactSupport, independent of PQSupport.
+	common.SetPQSupport(pqaddress.HRPMainnet, true)
+	common.SetPQCompactSupport(false)
 	common.RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
 		return []byte("[]"), nil
 	}
@@ -935,7 +937,7 @@ func TestCap2MempoolTxRejectsPQTransparentAndUnknownPoolTypes(t *testing.T) {
 		PoolTypes: []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT},
 	}, &testmempooltx{})
 	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("expected codes.Unimplemented, got %v (code=%v)", err, status.Code(err))
+		t.Fatalf("expected codes.Unimplemented when PQCompactSupport is false, got %v (code=%v)", err, status.Code(err))
 	}
 
 	for _, tc := range []struct {
@@ -944,6 +946,8 @@ func TestCap2MempoolTxRejectsPQTransparentAndUnknownPoolTypes(t *testing.T) {
 	}{
 		{name: "pool_type_invalid", pools: []walletrpc.PoolType{walletrpc.PoolType_POOL_TYPE_INVALID}},
 		{name: "sapling_then_invalid", pools: []walletrpc.PoolType{walletrpc.PoolType_SAPLING, walletrpc.PoolType_POOL_TYPE_INVALID}},
+		{name: "pq_then_invalid", pools: []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT, walletrpc.PoolType_POOL_TYPE_INVALID}},
+		{name: "pq_then_unknown_99", pools: []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT, walletrpc.PoolType(99)}},
 		{name: "unknown_99", pools: []walletrpc.PoolType{walletrpc.PoolType(99)}},
 		{name: "unknown_99_100", pools: []walletrpc.PoolType{walletrpc.PoolType(99), walletrpc.PoolType(100)}},
 	} {
@@ -955,6 +959,16 @@ func TestCap2MempoolTxRejectsPQTransparentAndUnknownPoolTypes(t *testing.T) {
 				t.Fatalf("pools=%v: expected codes.InvalidArgument, got %v (code=%v)", tc.pools, err, status.Code(err))
 			}
 		})
+	}
+
+	// Conversely, when PQCompactSupport is true and PQSupport is false,
+	// GetMempoolTx with PQ_TRANSPARENT must succeed.
+	common.SetPQSupport(pqaddress.HRPMainnet, false)
+	common.SetPQCompactSupport(true)
+	if err := lwd.GetMempoolTx(&walletrpc.GetMempoolTxRequest{
+		PoolTypes: []walletrpc.PoolType{walletrpc.PoolType_PQ_TRANSPARENT},
+	}, &testmempooltx{}); err != nil {
+		t.Fatalf("expected GetMempoolTx with PQ_TRANSPARENT to succeed when PQCompactSupport is true, got %v", err)
 	}
 }
 

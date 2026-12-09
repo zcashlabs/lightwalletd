@@ -52,7 +52,7 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.7.0-pq.0"
+const LightwalletProtocolVersion = "v0.7.0-pq.1"
 
 type Options struct {
 	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
@@ -369,6 +369,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		info := proto.Clone(lightdInfoCache).(*walletrpc.LightdInfo)
 		lightdInfoCacheMutex.RUnlock()
 		_, info.PqTransparentSupport = PQSupport()
+		info.PqCompactSupport = PQCompactSupport()
 		return info, nil
 	}
 	lightdInfoCacheMutex.RUnlock()
@@ -456,6 +457,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 
 		LightwalletProtocolVersion: LightwalletProtocolVersion,
 		PqTransparentSupport:       pqSupported,
+		PqCompactSupport:           PQCompactSupport(),
 	}
 
 	// Update cache
@@ -1022,7 +1024,7 @@ func GetBlockRange(ctx context.Context, cache *BlockCache, blockOut chan<- *wall
 		return
 	}
 	if slices.Contains(span.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
-		if _, supported := PQSupport(); !supported {
+		if !PQCompactSupport() {
 			select {
 			case errOut <- status.Error(codes.Unimplemented, "GetBlockRange: post-quantum transparent pool is not supported by this server"):
 			case <-ctx.Done():
