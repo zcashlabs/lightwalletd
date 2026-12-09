@@ -35,7 +35,7 @@ type rawTransaction struct {
 	ironwoodActions []action
 	// Post-quantum (PQ) transparent inputs and outputs from the draft
 	// PQ-amended v7 transparent bundle (valargroup/zips#26,
-	// zakura-core/common#775@7a69f4f7). Compact transactions omit both.
+	// zakura-core/common#775@7a69f4f7).
 	pqInputs  []txIn
 	pqOutputs []pqTxOut
 	// Whether a ZIP 248 v7 transaction carries a coinbase bundle, its

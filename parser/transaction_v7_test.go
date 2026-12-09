@@ -1347,9 +1347,8 @@ func TestZip248VersionGroupIDIsDerivedFromItsName(t *testing.T) {
 	}
 }
 
-// indexer-testing-13: one assigned group ID (D-10). The private placeholder
-// 0xFFFFFFF7 that Common and Zakura write today is not it, so a transaction
-// or block that carries it is rejected.
+// indexer-testing-13: one assigned group ID (D-10). The retired placeholder
+// 0xFFFFFFF7 is not it, so a transaction or block that carries it is rejected.
 func TestZip248RejectsPlaceholderVersionGroupID(t *testing.T) {
 	placeholder := []byte{0xf7, 0xff, 0xff, 0xff}
 	coinbase := buildV7Tx(v7TestBranchID,
