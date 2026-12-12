@@ -278,11 +278,31 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: %s", err.Error())
 	}
 
-	for _, txidstr := range txids {
-		txidBigEndian, _ := hex.DecodeString(txidstr)
+	// Validate and deduplicate txids in first-seen order before fetching raw
+	// transactions. Backends may return a txid more than once (for example,
+	// when a transaction both spends and creates outputs for the same address)
+	// or with varying hex case, and a malformed entry must fail the reply
+	// rather than panic or stream partial history.
+	seen := make(map[hash32.T]struct{}, len(txids))
+	uniqueTxids := make([]hash32.T, 0, len(txids))
+	for i, txidstr := range txids {
+		txidBigEndian, err := hash32.Decode(txidstr)
+		if err != nil {
+			return status.Errorf(codes.Internal,
+				"GetTaddressTransactions: invalid txid at index %d in getaddresstxids reply: expected 32-byte hex string",
+				i)
+		}
+		if _, dup := seen[txidBigEndian]; dup {
+			continue
+		}
+		seen[txidBigEndian] = struct{}{}
+		uniqueTxids = append(uniqueTxids, txidBigEndian)
+	}
+
+	for _, txidBigEndian := range uniqueTxids {
 		// Txid is read as a string, which is in big-endian order. But when converting
 		// to bytes, it should be little-endian
-		txHash := hash32.ReverseSlice(txidBigEndian)
+		txHash := hash32.ToSlice(hash32.Reverse(txidBigEndian))
 		tx, err := s.GetTransaction(timeout, &walletrpc.TxFilter{Hash: txHash})
 		if err != nil {
 			return err
@@ -293,7 +313,7 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 		if tx.Height == 0 || tx.Height == math.MaxUint64 || tx.Height < start || tx.Height > end {
 			return status.Errorf(codes.Aborted,
 				"GetTaddressTransactions: transaction %s has height %d inconsistent with mined range [%d, %d]; retry request",
-				txidstr, tx.Height, start, end)
+				hash32.Encode(txidBigEndian), tx.Height, start, end)
 		}
 		if err = resp.Send(tx); err != nil {
 			return err
