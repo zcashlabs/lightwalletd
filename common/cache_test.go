@@ -384,3 +384,172 @@ func TestCachePreservesCurrentVersionAcrossRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestNU8ActivationHeightDefaults(t *testing.T) {
+	if h, ok := nu8ActivationHeight("main"); !ok || h != 3_685_000 {
+		t.Fatalf("main NU8 height = (%d, %v), want (3685000, true)", h, ok)
+	}
+	if h, ok := nu8ActivationHeight("test"); !ok || h != 4_726_000 {
+		t.Fatalf("test NU8 height = (%d, %v), want (4726000, true)", h, ok)
+	}
+	if _, ok := nu8ActivationHeight("regtest"); ok {
+		t.Fatal("regtest must not have a fixed NU8 height")
+	}
+}
+
+func TestCacheUpgradePreAndPostNU8(t *testing.T) {
+	defer resetGlobals()
+
+	makeChain := func(n int) []*walletrpc.CompactBlock {
+		out := make([]*walletrpc.CompactBlock, n)
+		var prev []byte
+		for h := 0; h < n; h++ {
+			out[h] = makeSyntheticBlock(h, 0x01, prev)
+			prev = out[h].Hash
+		}
+		return out
+	}
+
+	writeUnversionedCache := func(t *testing.T, dir, chain string, blocks []*walletrpc.CompactBlock) {
+		t.Helper()
+		c := NewBlockCache(dir, chain, 0, -1)
+		for h, b := range blocks {
+			if err := c.Add(h, b); err != nil {
+				c.Close()
+				t.Fatalf("Add(%d): %v", h, err)
+			}
+		}
+		c.Close()
+		if err := os.Remove(DbVersionFileName(dir, chain)); err != nil {
+			t.Fatalf("remove version file: %v", err)
+		}
+	}
+
+	t.Run("mainnet_pre_nu8_upgrades_in_place", func(t *testing.T) {
+		prevMain := mainnetNU8Height
+		mainnetNU8Height = 5
+		defer func() { mainnetNU8Height = prevMain }()
+
+		dir := t.TempDir()
+		blocks := makeChain(4) // heights 0..3, all below NU8 height 5
+		writeUnversionedCache(t, dir, "main", blocks)
+
+		RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+			t.Fatal("unexpected node RPC when upgrading pre-NU8 mainnet cache")
+			return nil, nil
+		}
+		c := NewBlockCache(dir, "main", 0, -1)
+		defer c.Close()
+
+		if got := c.GetLatestHeight(); got != 3 {
+			t.Fatalf("GetLatestHeight = %d, want 3", got)
+		}
+		for h, want := range blocks {
+			got, err := GetBlock(context.Background(), c, h)
+			if err != nil || !proto.Equal(got, want) {
+				t.Fatalf("height %d: got (%v, %v), want %v", h, got, err, want)
+			}
+		}
+		ver, err := os.ReadFile(DbVersionFileName(dir, "main"))
+		if err != nil || string(ver) != cacheFormatVersion+"\n" {
+			t.Fatalf("version file = %q (%v), want %q", string(ver), err, cacheFormatVersion+"\n")
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		chain string
+		set   func(int) func()
+	}{
+		{
+			name:  "mainnet_post_nu8_rewinds_only_to_nu8",
+			chain: "main",
+			set: func(h int) func() {
+				prev := mainnetNU8Height
+				mainnetNU8Height = h
+				return func() { mainnetNU8Height = prev }
+			},
+		},
+		{
+			name:  "testnet_post_nu8_rewinds_only_to_nu8",
+			chain: "test",
+			set: func(h int) func() {
+				prev := testnetNU8Height
+				testnetNU8Height = h
+				return func() { testnetNU8Height = prev }
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := tc.set(3)
+			defer restore()
+
+			dir := t.TempDir()
+			blocks := makeChain(6) // heights 0..5, NU8 activates at 3
+			writeUnversionedCache(t, dir, tc.chain, blocks)
+
+			c := NewBlockCache(dir, tc.chain, 0, -1)
+			if got := c.GetLatestHeight(); got != 2 {
+				c.Close()
+				t.Fatalf("GetLatestHeight = %d, want 2 (nu8Height-1)", got)
+			}
+			if got := c.GetNextHeight(); got != 3 {
+				c.Close()
+				t.Fatalf("GetNextHeight = %d, want 3 (nu8Height)", got)
+			}
+			if got := c.GetLatestHash(); string(got[:]) != string(blocks[2].Hash) {
+				c.Close()
+				t.Fatalf("GetLatestHash mismatch after NU8 rewind")
+			}
+			// Pre-NU8 blocks 0..2 are preserved; post-NU8 blocks 3..5 were truncated.
+			for h := 0; h < 3; h++ {
+				if got := c.Get(h); !proto.Equal(got, blocks[h]) {
+					c.Close()
+					t.Fatalf("pre-NU8 block %d damaged: got %v", h, got)
+				}
+			}
+			for h := 3; h < 6; h++ {
+				if got := c.Get(h); got != nil {
+					c.Close()
+					t.Fatalf("post-NU8 block %d should have been truncated, got %v", h, got)
+				}
+			}
+			// Appending a freshly ingested NU8 block at height 3 must succeed
+			// cleanly on disk and survive a restart.
+			freshNU8 := makeSyntheticBlock(3, 0x02, blocks[2].Hash)
+			if err := c.Add(3, freshNU8); err != nil {
+				c.Close()
+				t.Fatalf("Add(3) after NU8 rewind: %v", err)
+			}
+			c.Close()
+
+			reopened := NewBlockCache(dir, tc.chain, 0, -1)
+			defer reopened.Close()
+			if reopened.GetLatestHeight() != 3 {
+				t.Fatalf("reopened GetLatestHeight = %d, want 3", reopened.GetLatestHeight())
+			}
+			if got := reopened.Get(3); !proto.Equal(got, freshNU8) {
+				t.Fatalf("reopened block 3 mismatch: got %v, want %v", got, freshNU8)
+			}
+		})
+	}
+
+	t.Run("unrecognized_version_file_still_rebuilds", func(t *testing.T) {
+		prevMain := mainnetNU8Height
+		mainnetNU8Height = 5
+		defer func() { mainnetNU8Height = prevMain }()
+
+		dir := t.TempDir()
+		blocks := makeChain(4)
+		writeUnversionedCache(t, dir, "main", blocks)
+		if err := os.WriteFile(DbVersionFileName(dir, "main"), []byte("99\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		c := NewBlockCache(dir, "main", 0, -1)
+		defer c.Close()
+		if got := c.GetLatestHeight(); got != -1 {
+			t.Fatalf("unrecognized version file should rebuild cache, got latest height %d", got)
+		}
+	})
+}

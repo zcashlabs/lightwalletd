@@ -23,6 +23,28 @@ import (
 // on-disk block cache so upgrades with new compact fields rebuild stale caches.
 const cacheFormatVersion = "2"
 
+// ZIP 280 NU8 activation heights for networks with fixed activation heights.
+// Package variables so unit tests can exercise pre-NU8 and post-NU8 upgrades
+// without materializing millions of synthetic blocks.
+var (
+	mainnetNU8Height = 3_685_000
+	testnetNU8Height = 4_726_000
+)
+
+// nu8ActivationHeight returns the first height at which chainName can contain
+// ZIP 248 v7 / ZIP 273 post-quantum blocks, or (0, false) for chains without a
+// fixed activation height (such as regtest).
+func nu8ActivationHeight(chainName string) (int, bool) {
+	switch chainName {
+	case "main":
+		return mainnetNU8Height, true
+	case "test":
+		return testnetNU8Height, true
+	default:
+		return 0, false
+	}
+}
+
 // BlockCache contains a consecutive set of recent compact blocks in marshalled form.
 type BlockCache struct {
 	lengthsName, blocksName string // pathnames
@@ -182,16 +204,18 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 	versionPath := DbVersionFileName(dbPath, chainName)
 	verBytes, verErr := os.ReadFile(versionPath)
 	versionMatches := verErr == nil && strings.TrimSpace(string(verBytes)) == cacheFormatVersion
-	if len(lengths) > 0 && !versionMatches {
+	// An unversioned cache (missing version file) was written by a pre-PQ
+	// build whose compact block projection is identical for all heights below
+	// NU8 activation. On networks with a fixed ZIP 280 NU8 activation height,
+	// keep pre-NU8 blocks intact and rewind only blocks at or above NU8; on
+	// other chains (or an unrecognized version file), rebuild from scratch.
+	nu8Height, hasFixedNU8 := nu8ActivationHeight(chainName)
+	canRewindToNU8 := os.IsNotExist(verErr) && hasFixedNU8
+	if len(lengths) > 0 && !versionMatches && !canRewindToNU8 {
 		Log.Warning("block cache format version mismatch, recreating the cache")
 		c.clearDbFiles()
 		c.nextBlock = startHeight
 		lengths = nil
-	}
-	if !versionMatches {
-		if err := os.WriteFile(versionPath, []byte(cacheFormatVersion+"\n"), 0644); err != nil {
-			Log.Fatal("write ", versionPath, " failed: ", err)
-		}
 	}
 	// 4 bytes per lengths[] value (block length)
 	if syncFromHeight >= 0 {
@@ -246,6 +270,26 @@ func NewBlockCache(dbPath string, chainName string, startHeight int, syncFromHei
 	// Otherwise, a reorg that occurred while the server was down would go
 	// undetected, permanently leaving orphan blocks in the cache.
 	c.setLatestHash()
+
+	// Complete pre-PQ cache migration on fixed-NU8 networks: keep all pre-NU8
+	// blocks intact and truncate only heights >= nu8Height before stamping the
+	// version file so a crash mid-migration cannot stamp stale post-NU8 blocks.
+	if !versionMatches && canRewindToNU8 && c.nextBlock > c.firstBlock {
+		if c.nextBlock > nu8Height {
+			Log.Warning("upgrading pre-PQ block cache: rewinding from height ", c.nextBlock-1,
+				" to NU8 activation height ", nu8Height)
+			c.Reorg(nu8Height)
+			c.Sync()
+		} else {
+			Log.Info("upgrading pre-PQ block cache in place (tip ", c.nextBlock-1,
+				" is below NU8 activation height ", nu8Height, ")")
+		}
+	}
+	if !versionMatches {
+		if err := os.WriteFile(versionPath, []byte(cacheFormatVersion+"\n"), 0644); err != nil {
+			Log.Fatal("write ", versionPath, " failed: ", err)
+		}
+	}
 	return c
 }
 
