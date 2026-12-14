@@ -46,6 +46,32 @@ func SetPQSupport(hrp string, supported bool) {
 	pqSupport.supported = supported
 }
 
+// pqCompactSupport records whether this server extracts and serves
+// CompactTx.pqVin and CompactTx.pqVout for v7 transactions in GetBlock,
+// GetBlockRange, and GetMempoolTx. It defaults to true (disabled == false)
+// because lightwalletd's v7 parser always populates compact PQ fields and
+// NewBlockCache rebuilds stale pre-PQ on-disk caches via cacheFormatVersion.
+var pqCompactSupport struct {
+	sync.Mutex
+	disabled bool
+}
+
+// PQCompactSupport reports whether compact PQ scanning (PoolType.PQ_TRANSPARENT
+// and CompactTx.pqVin/pqVout) is enabled on this server.
+func PQCompactSupport() bool {
+	pqCompactSupport.Lock()
+	defer pqCompactSupport.Unlock()
+	return !pqCompactSupport.disabled
+}
+
+// SetPQCompactSupport overrides compact PQ support. Tests use it to verify
+// PQ_TRANSPARENT UNIMPLEMENTED gating and GetBlockRangeNullifiers stripping.
+func SetPQCompactSupport(supported bool) {
+	pqCompactSupport.Lock()
+	defer pqCompactSupport.Unlock()
+	pqCompactSupport.disabled = !supported
+}
+
 // pqProbeHRPs returns the HRP to probe on chain, the getblockchaininfo chain
 // name (with Regtest resolved by genesis block).
 func pqProbeHRPs(chain string) []string {

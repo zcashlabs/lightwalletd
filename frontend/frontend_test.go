@@ -75,6 +75,7 @@ func resetGlobals() {
 	mempoolRefreshing = false
 	mempoolPartial = nil
 	common.SetPQSupport("", false)
+	common.SetPQCompactSupport(true)
 	common.Time.Now = nil
 }
 

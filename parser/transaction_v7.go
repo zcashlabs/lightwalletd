@@ -63,8 +63,8 @@ type v7BundleData struct {
 	data []byte
 }
 
-// pqTxOut is a post-quantum transparent output from the draft PQ-amended v7
-// transparent bundle (valargroup/zips#26, zakura-core/common#775@7a69f4f7).
+// pqTxOut is a post-quantum transparent output from the ZIP 273 v7
+// transparent bundle (Common 7.0.0).
 // Rather than a scriptPubKey, it carries a value, format byte, signature
 // scheme byte, and 32-byte commitment to the spending script body.
 type pqTxOut struct {
@@ -377,9 +377,8 @@ func parseV7Inputs(s *bytestring.String, label string) ([]txIn, error) {
 	return inputs, nil
 }
 
-// parseV7Transparent decodes Transparent Effecting Data per ZIP 248 amended
-// with draft post-quantum transparent lists (valargroup/zips#26,
-// zakura-core/common#775@7a69f4f7): legacy inputs and outputs, PQ inputs and
+// parseV7Transparent decodes Transparent Effecting Data per ZIP 248 and
+// ZIP 273 (Common 7.0.0): legacy inputs and outputs, PQ inputs and
 // outputs, and lock_time (present iff tx_in_count + pq_in_count > 0).
 func (tx *Transaction) parseV7Transparent(s *bytestring.String) error {
 	var err error

@@ -13,9 +13,9 @@ func TestString_read(t *testing.T) {
 }
 
 // indexer-testing-23: the descriptors carry the field numbers the wallet
-// reads. The wallet's vendored service.proto names LightdInfo field 19,
-// GetAddressUtxosReply field 7 and PqOutputData fields 1 to 3;
-// lightwallet-protocol#39 names the compact fields and the pool type.
+// reads. lightwallet-protocol v0.7.0-pq.1 defines LightdInfo fields 19 and 20,
+// GetAddressUtxosReply field 7, PqOutputData fields 1 to 3, the compact PQ
+// fields, and PoolType.PQ_TRANSPARENT.
 func TestPQWireFieldNumbers(t *testing.T) {
 	type field struct {
 		message     protoreflect.MessageDescriptor
@@ -31,6 +31,7 @@ func TestPQWireFieldNumbers(t *testing.T) {
 	pqOut := (&CompactPqTxOut{}).ProtoReflect().Descriptor()
 	for _, f := range []field{
 		{lightdInfo, "pqTransparentSupport", 19, protoreflect.BoolKind, protoreflect.Optional},
+		{lightdInfo, "pqCompactSupport", 20, protoreflect.BoolKind, protoreflect.Optional},
 		{utxo, "pq", 7, protoreflect.MessageKind, protoreflect.Optional},
 		{pqData, "format", 1, protoreflect.Uint32Kind, protoreflect.Optional},
 		{pqData, "scheme", 2, protoreflect.Uint32Kind, protoreflect.Optional},
@@ -63,8 +64,8 @@ func TestPQWireFieldNumbers(t *testing.T) {
 	if v := pool.Values().ByName("PQ_TRANSPARENT"); v == nil || v.Number() != 5 {
 		t.Errorf("PoolType.PQ_TRANSPARENT = %v, want 5", v)
 	}
-	if fd := lightdInfo.Fields().ByNumber(20); fd != nil {
-		t.Errorf("LightdInfo has field 20 (%s); the wallet reads none", fd.Name())
+	if fd := lightdInfo.Fields().ByNumber(21); fd != nil {
+		t.Errorf("LightdInfo has unexpected field 21 (%s)", fd.Name())
 	}
 	service := File_service_proto.Services().ByName("CompactTxStreamer")
 	if service == nil {

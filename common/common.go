@@ -52,7 +52,7 @@ var (
 // in lockstep with the lightwallet-protocol subtree under
 // lightwallet-protocol/ - and only once the server actually serves everything
 // the named version specifies.
-const LightwalletProtocolVersion = "v0.7.0-pq.0"
+const LightwalletProtocolVersion = "v0.7.0-pq.1"
 
 type Options struct {
 	GRPCBindAddr             string `json:"grpc_bind_address,omitempty"`
@@ -369,6 +369,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 		info := proto.Clone(lightdInfoCache).(*walletrpc.LightdInfo)
 		lightdInfoCacheMutex.RUnlock()
 		_, info.PqTransparentSupport = PQSupport()
+		info.PqCompactSupport = PQCompactSupport()
 		return info, nil
 	}
 	lightdInfoCacheMutex.RUnlock()
@@ -456,6 +457,7 @@ func GetLightdInfo() (*walletrpc.LightdInfo, error) {
 
 		LightwalletProtocolVersion: LightwalletProtocolVersion,
 		PqTransparentSupport:       pqSupported,
+		PqCompactSupport:           PQCompactSupport(),
 	}
 
 	// Update cache
@@ -882,6 +884,16 @@ func blockIngestorSerial(c *BlockCache, rep int) {
 	}
 }
 
+// stripCompactBlockPQ removes PQ transparent inputs and outputs from every
+// transaction in block in place, matching service.proto when pqCompactSupport
+// is false.
+func stripCompactBlockPQ(block *walletrpc.CompactBlock) {
+	for _, tx := range block.Vtx {
+		tx.PqVin = nil
+		tx.PqVout = nil
+	}
+}
+
 // GetBlock returns the compact block at the requested height, first by querying
 // the cache, then, if not found, will request the block from zcashd. It returns
 // nil if no block exists at this height.
@@ -890,22 +902,24 @@ func GetBlock(ctx context.Context, cache *BlockCache, height int) (*walletrpc.Co
 	// First, check the cache to see if we have the block
 	var block *walletrpc.CompactBlock
 	if cache != nil {
-		block := cache.Get(height)
-		if block != nil {
-			return block, nil
-		}
-	}
-
-	// Not in the cache
-	block, err := getBlockFromRPC(ctx, height)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"GetBlock: getblock failed, error: %s", err.Error())
+		block = cache.Get(height)
 	}
 	if block == nil {
-		// Block height is too large
-		return nil, status.Errorf(codes.OutOfRange,
-			"GetBlock: block %d is newer than the latest block", height)
+		// Not in the cache
+		var err error
+		block, err = getBlockFromRPC(ctx, height)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"GetBlock: getblock failed, error: %s", err.Error())
+		}
+		if block == nil {
+			// Block height is too large
+			return nil, status.Errorf(codes.OutOfRange,
+				"GetBlock: block %d is newer than the latest block", height)
+		}
+	}
+	if !PQCompactSupport() {
+		stripCompactBlockPQ(block)
 	}
 	return block, nil
 }
@@ -1022,7 +1036,7 @@ func GetBlockRange(ctx context.Context, cache *BlockCache, blockOut chan<- *wall
 		return
 	}
 	if slices.Contains(span.PoolTypes, walletrpc.PoolType_PQ_TRANSPARENT) {
-		if _, supported := PQSupport(); !supported {
+		if !PQCompactSupport() {
 			select {
 			case errOut <- status.Error(codes.Unimplemented, "GetBlockRange: post-quantum transparent pool is not supported by this server"):
 			case <-ctx.Done():

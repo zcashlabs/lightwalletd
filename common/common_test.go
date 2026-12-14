@@ -131,6 +131,7 @@ func resetGlobals() {
 	g_refreshing = false
 	g_generation = 0
 	SetPQSupport("", false)
+	SetPQCompactSupport(true)
 }
 
 // ------------------------------------------ GetLightdInfo()
@@ -231,8 +232,11 @@ func TestGetLightdInfo(t *testing.T) {
 	if getLightdInfo.LightwalletProtocolVersion != LightwalletProtocolVersion {
 		t.Error("unexpected LightwalletProtocolVersion", getLightdInfo.LightwalletProtocolVersion)
 	}
-	if getLightdInfo.LightwalletProtocolVersion == "" {
-		t.Error("LightwalletProtocolVersion must not be empty")
+	if getLightdInfo.LightwalletProtocolVersion != "v0.7.0-pq.1" {
+		t.Error("unexpected LightwalletProtocolVersion value", getLightdInfo.LightwalletProtocolVersion)
+	}
+	if !getLightdInfo.PqCompactSupport {
+		t.Error("expected PqCompactSupport to default to true")
 	}
 	// If more than one network upgrade is pending, the closest
 	// (next) should be reported.
@@ -245,6 +249,88 @@ func TestGetLightdInfo(t *testing.T) {
 
 	if sleepCount != 1 || sleepDuration != 15*time.Second {
 		t.Error("unexpected sleeps", sleepCount, sleepDuration)
+	}
+}
+
+// TestGetLightdInfoNU8Mainnet verifies that GetLightdInfo reports Zakura 1.10.0's
+// Mainnet NU8 activation height (3,685,000, branch ID 42e13092) while pending
+// and switches ConsensusBranchId to 42e13092 once active.
+func TestGetLightdInfoNU8Mainnet(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	Time.Now = time.Now
+
+	for _, tc := range []struct {
+		name           string
+		blocks         int
+		nu8Status      string
+		chaintip       string
+		wantUpgrade    string
+		wantUpgradeHgt uint64
+		wantBranchID   string
+	}{
+		{
+			name:           "pending_mainnet_nu8",
+			blocks:         3_600_000,
+			nu8Status:      "pending",
+			chaintip:       "77190ad9",
+			wantUpgrade:    "NU8",
+			wantUpgradeHgt: 3_685_000,
+			wantBranchID:   "77190ad9",
+		},
+		{
+			name:           "active_mainnet_nu8",
+			blocks:         3_685_000,
+			nu8Status:      "active",
+			chaintip:       "42e13092",
+			wantUpgrade:    "",
+			wantUpgradeHgt: 0,
+			wantBranchID:   "42e13092",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lightdInfoCache = nil
+			RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
+				switch method {
+				case "getinfo":
+					return json.Marshal(ZcashdRpcReplyGetinfo{
+						Build:      "v1.10.0",
+						Subversion: "/Zakura:1.10.0/",
+					})
+				case "getblockchaininfo":
+					return json.Marshal(ZcashdRpcReplyGetblockchaininfo{
+						Chain:           "main",
+						Blocks:          tc.blocks,
+						EstimatedHeight: tc.blocks,
+						Consensus: ConsensusInfo{
+							Chaintip:  tc.chaintip,
+							Nextblock: tc.chaintip,
+						},
+						Upgrades: map[string]Upgradeinfo{
+							"76b809bb": {Name: "Sapling", ActivationHeight: 419_200, Status: "active"},
+							"77190ad9": {Name: "NU7", ActivationHeight: 3_543_405, Status: "active"},
+							"42e13092": {Name: "NU8", ActivationHeight: 3_685_000, Status: tc.nu8Status},
+						},
+					})
+				}
+				t.Fatalf("unexpected RPC method %q", method)
+				return nil, nil
+			}
+			info, err := GetLightdInfo()
+			if err != nil {
+				t.Fatalf("GetLightdInfo: %v", err)
+			}
+			if info.ChainName != "main" {
+				t.Errorf("ChainName = %q, want main", info.ChainName)
+			}
+			if info.UpgradeName != tc.wantUpgrade || info.UpgradeHeight != tc.wantUpgradeHgt {
+				t.Errorf("Upgrade = (%q, %d), want (%q, %d)",
+					info.UpgradeName, info.UpgradeHeight, tc.wantUpgrade, tc.wantUpgradeHgt)
+			}
+			if info.ConsensusBranchId != tc.wantBranchID {
+				t.Errorf("ConsensusBranchId = %q, want %q", info.ConsensusBranchId, tc.wantBranchID)
+			}
+		})
 	}
 }
 

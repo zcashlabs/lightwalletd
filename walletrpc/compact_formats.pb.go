@@ -196,8 +196,7 @@ func (x *CompactBlock) GetChainMetadata() *ChainMetadata {
 // is relevant to it (either pays to it or spends from it) via shielded elements. Additionally,
 // it can optionally include the minimum necessary data to detect payments to transparent addresses
 // related to your wallet.
-// It can also optionally include the post-quantum (PQ) inputs and outputs of
-// the transaction's transparent bundle.
+// It can also include post-quantum (PQ) transparent inputs and outputs.
 type CompactTx struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The index of the transaction within the block.
@@ -208,19 +207,18 @@ type CompactTx struct {
 	// or hex-encoded; the byte-reversed and hex-encoded representation is
 	// exclusively a textual representation of a txid.
 	Txid []byte `protobuf:"bytes,2,opt,name=txid,proto3" json:"txid,omitempty"`
-	// The transaction fee: present if server can provide.
+	// The transaction fee, if the server can provide it.
 	//
-	// A v7 transaction records its fee explicitly, in the delta of its fee
-	// bundle (ZIP 248 bundle type 5). For a non-coinbase v7 transaction, the
-	// fee is the negated fee delta, so any server can provide it, whatever
-	// inputs the transaction spends. In a v7 coinbase transaction, the fee
-	// delta is the fees the block collects, not a fee the coinbase pays: a
-	// coinbase transaction pays no fee.
+	// For a non-coinbase v7 transaction, the fee is the negated ZIP 248 fee
+	// bundle delta (bundle type 5). If the fee-bundle entry is absent, the
+	// fee is zero. If the fee exceeds uint32's maximum, leave this field at
+	// zero (unreported); do not truncate or wrap it. A coinbase transaction
+	// pays no fee, so its fee is zero even if its fee-bundle delta records
+	// fees collected by the block. Zero also represents an unreported fee;
+	// clients requiring an exact fee can decode the full transaction.
 	//
-	// For an earlier transaction version, in the case of a stateless server
-	// and a transaction with transparent inputs, this will be unset because
-	// the calculation requires reference to prior transactions. If there are
-	// no transparent inputs, the fee will be calculable as:
+	// For earlier versions, a stateless server leaves this unset when the
+	// transaction has transparent inputs. Otherwise, the fee is:
 	//    valueBalanceSapling + valueBalanceOrchard + valueBalanceIronwood
 	//    + sum(vPubNew) - sum(vPubOld) - sum(tOut)
 	Fee             uint32                  `protobuf:"varint,3,opt,name=fee,proto3" json:"fee,omitempty"`
@@ -235,25 +233,20 @@ type CompactTx struct {
 	// represents a coinbase transaction, as the coinbase transaction is always the
 	// first transaction in any block.
 	Vin []*CompactTxIn `protobuf:"bytes,7,rep,name=vin,proto3" json:"vin,omitempty"`
-	// A sequence of transparent outputs being created by the transaction's
-	// transparent bundle. These have outpoint indices 0 to n - 1, where n is
-	// the number of outputs of the transparent bundle. PQ transparent outputs
-	// never appear here; see `pqVout`.
+	// Legacy transparent outputs (outpoint indices 0 to n - 1).
+	// PQ outputs appear in `pqVout`.
 	Vout []*TxOut `protobuf:"bytes,8,rep,name=vout,proto3" json:"vout,omitempty"`
-	// The post-quantum (PQ) inputs of the transaction's transparent bundle, in
-	// list order. Each one spends a PQ transparent output.
-	//
-	// A PQ input appears only here, never in `vin`, and a legacy transparent
-	// input appears only in `vin`. A coinbase transaction has no PQ inputs.
-	//
-	// Present only when the request selects `PoolType.PQ_TRANSPARENT`, and in
-	// the result of `GetBlock`.
+	// PQ transparent inputs of a v7 transaction, in list order.
+	// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+	// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+	// is true. Clients MUST check the flag before treating an empty list as
+	// evidence that the transaction has no PQ inputs.
 	PqVin []*CompactTxIn `protobuf:"bytes,10,rep,name=pqVin,proto3" json:"pqVin,omitempty"`
-	// The PQ outputs of the transaction's transparent bundle, in list order.
-	// A coinbase transaction may have PQ outputs.
-	//
-	// Present only when the request selects `PoolType.PQ_TRANSPARENT`, and in
-	// the result of `GetBlock`.
+	// PQ transparent outputs of a v7 transaction, in list order.
+	// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+	// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+	// is true. Clients MUST check the flag before treating an empty list as
+	// evidence that the transaction has no PQ outputs.
 	PqVout        []*CompactPqTxOut `protobuf:"bytes,11,rep,name=pqVout,proto3" json:"pqVout,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -373,10 +366,8 @@ type CompactTxIn struct {
 	// byte array must be in protocol order and MUST NOT be reversed or
 	// hex-encoded.
 	PrevoutTxid []byte `protobuf:"bytes,1,opt,name=prevoutTxid,proto3" json:"prevoutTxid,omitempty"`
-	// The index of the output being spent in the outpoint space of the
-	// transaction referred to by `prevoutTxid`. For an entry of `vin`, this is
-	// the output's index in that transaction's `vout` array. For an entry of
-	// `pqVin`, this is the `index` of the spent `CompactPqTxOut`.
+	// Output index in `prevoutTxid`: `vout` index for `vin`, or
+	// `CompactPqTxOut.index` for `pqVin`.
 	PrevoutIndex  uint32 `protobuf:"varint,2,opt,name=prevoutIndex,proto3" json:"prevoutIndex,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -484,32 +475,16 @@ func (x *TxOut) GetScriptPubKey() []byte {
 	return nil
 }
 
-// A post-quantum (PQ) transparent output, from the PQ output list of a v7
-// transaction's transparent bundle.
-//
-// A PQ output is not a script. It is a value, an output format, a signature
-// scheme within that format, and a commitment to the script that a spend must
-// reveal and satisfy. PQ value is transparent value: PQ coins have no
-// separate chain value pool.
+// A v7 post-quantum (PQ) transparent output (ZIP 273).
 type CompactPqTxOut struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The value of the output, in zatoshis.
-	Value uint64 `protobuf:"varint,1,opt,name=value,proto3" json:"value,omitempty"`
-	// The output format. In format 0, the commitment is the BLAKE2b-256 hash
-	// of the committed script, personalized with "ZcashIP273Script".
-	Format uint32 `protobuf:"varint,2,opt,name=format,proto3" json:"format,omitempty"`
-	// The signature scheme within the output format. Format 0 defines scheme
-	// 1, Bonsai (ZPQ-B2SB-160).
-	Scheme uint32 `protobuf:"varint,3,opt,name=scheme,proto3" json:"scheme,omitempty"`
-	// The commitment to the script that a spend must reveal and satisfy: 32
-	// bytes in format 0.
-	Commitment []byte `protobuf:"bytes,4,opt,name=commitment,proto3" json:"commitment,omitempty"`
-	// The output's index in its transaction's outpoint space. PQ output `j`
-	// (counting from zero, in list order) has index `n + j`, where `n` is the
-	// number of legacy outputs of the transaction's transparent bundle. A
-	// spend names this output as (`txid`, `index`). The server computes the
-	// index, so a client does not need the transparent output count, and the
-	// index stays correct when the server prunes `vout`.
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Value      uint64                 `protobuf:"varint,1,opt,name=value,proto3" json:"value,omitempty"`          // Output value in zatoshis.
+	Format     uint32                 `protobuf:"varint,2,opt,name=format,proto3" json:"format,omitempty"`        // Output format byte (0 for ZIP 273 format 0).
+	Scheme     uint32                 `protobuf:"varint,3,opt,name=scheme,proto3" json:"scheme,omitempty"`        // Signature scheme byte within `format` (1 for Bonsai).
+	Commitment []byte                 `protobuf:"bytes,4,opt,name=commitment,proto3" json:"commitment,omitempty"` // Script body commitment bytes (32 bytes for format 0).
+	// Shared outpoint index n + j: n is the count of legacy outputs in the
+	// full creating transaction, even when `CompactTx.vout` is filtered out;
+	// j is this output's zero-based position in `CompactTx.pqVout`.
 	Index         uint32 `protobuf:"varint,5,opt,name=index,proto3" json:"index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
