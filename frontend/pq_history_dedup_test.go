@@ -47,6 +47,7 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 
 	cases := []struct {
 		name        string
+		address     string
 		txids       []string
 		overrideB   *rawReply
 		wantCode    codes.Code
@@ -57,13 +58,29 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 	}{
 		{
 			name:        "nonconsecutive_mixed_case_duplicates",
+			address:     pqAddrRegtest,
 			txids:       []string{txidA, strings.ToUpper(txidB), "A1b2C3d4" + txidA[8:], txidC, txidB, strings.ToUpper(txidA)},
 			wantCode:    codes.OK,
 			wantFetches: []string{txidA, txidB, txidC},
 			wantSent:    []string{txidA, txidB, txidC},
 		},
 		{
+			name:        "legacy_taddr_nonconsecutive_mixed_case_duplicates",
+			address:     "tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ",
+			txids:       []string{txidA, strings.ToUpper(txidB), txidA, txidC, txidB},
+			wantCode:    codes.OK,
+			wantFetches: []string{txidA, txidB, txidC},
+			wantSent:    []string{txidA, txidB, txidC},
+		},
+		{
+			name:     "empty_txid_list",
+			address:  pqAddrRegtest,
+			txids:    []string{},
+			wantCode: codes.OK,
+		},
+		{
 			name:        "valid_then_malformed_hex",
+			address:     pqAddrRegtest,
 			txids:       []string{txidA, badHex},
 			wantCode:    codes.Internal,
 			wantInErr:   "index 1",
@@ -71,18 +88,21 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 		},
 		{
 			name:      "valid_then_short_txid",
+			address:   pqAddrRegtest,
 			txids:     []string{txidA, strings.Repeat("ab", 31)},
 			wantCode:  codes.Internal,
 			wantInErr: "index 1",
 		},
 		{
 			name:      "valid_then_long_txid",
+			address:   pqAddrRegtest,
 			txids:     []string{txidA, strings.Repeat("ab", 33)},
 			wantCode:  codes.Internal,
 			wantInErr: "index 1",
 		},
 		{
 			name:        "duplicate_then_moved_out_of_range",
+			address:     pqAddrRegtest,
 			txids:       []string{txidA, strings.ToUpper(txidA), txidB},
 			overrideB:   &rawReply{data: []byte{0x07, 0x02, 0xbb}, height: int64(endHt + 1)},
 			wantCode:    codes.Aborted,
@@ -91,6 +111,7 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 		},
 		{
 			name:        "duplicate_then_missing_tx",
+			address:     pqAddrRegtest,
 			txids:       []string{txidA, strings.ToUpper(txidA), txidB},
 			overrideB:   &rawReply{missing: true},
 			wantCode:    codes.NotFound,
@@ -133,7 +154,7 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 				}
 
 				filter := &walletrpc.TransparentAddressBlockFilter{
-					Address: pqAddrRegtest,
+					Address: tc.address,
 					Range:   &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: startHt}, End: &walletrpc.BlockID{Height: endHt}},
 				}
 				collector := &taddrTxCollector{}
