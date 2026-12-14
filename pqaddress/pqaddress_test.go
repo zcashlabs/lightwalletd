@@ -390,7 +390,8 @@ func isValidPaymentUA(s, network string) bool {
 				}
 				onlyTransparent = false
 			case pqTypecode: // PQ receiver (scheme || commitment)
-				if l != pqReceiverLen {
+				// Typecode 0x04 is defined for Revision 2 only, not Revision 0.
+				if isR0 || l != pqReceiverLen {
 					return false
 				}
 				hasBonsai = true
@@ -414,7 +415,9 @@ func isValidPaymentUA(s, network string) bool {
 	}
 	if hasBonsai {
 		for _, tc := range dataTypecodes {
-			if tc != pqTypecode && tc != 0x03 {
+			// Known receivers disallowed beside PQ: P2PKH, P2SH, Sapling.
+			// Orchard (0x03) and unknown receivers (ignored per ZIP 316) are valid.
+			if tc == 0x00 || tc == 0x01 || tc == 0x02 {
 				return false
 			}
 		}

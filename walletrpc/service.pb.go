@@ -34,19 +34,9 @@ const (
 	PoolType_SAPLING           PoolType = 2
 	PoolType_ORCHARD           PoolType = 3
 	PoolType_IRONWOOD          PoolType = 4
-	// Post-quantum (PQ) transparent inputs and outputs: `CompactTx.pqVin` and
-	// `CompactTx.pqVout`. PQ value is transparent value, so this value selects
-	// data, not a separate chain value pool. `TRANSPARENT` does not select PQ
-	// data, and `PQ_TRANSPARENT` does not select `vin` or `vout`.
-	//
-	// A server whose `LightdInfo.pqCompactSupport` is false MUST reject a
-	// `GetBlockRange` or `GetMempoolTx` request that names `PQ_TRANSPARENT`
-	// with `UNIMPLEMENTED`, rather than return `CompactTx` values without PQ
-	// data. `GetBlockRangeNullifiers` returns no transparent data, so it
-	// ignores `PQ_TRANSPARENT` instead; see that method. Servers that predate
-	// this value may ignore it and return no data for it, so clients MUST
-	// check `LightdInfo.pqCompactSupport` before trusting a `PQ_TRANSPARENT`
-	// scan.
+	// Selects `CompactTx.pqVin` and `CompactTx.pqVout` only.
+	// If `LightdInfo.pqCompactSupport` is false, `GetBlockRange` and `GetMempoolTx`
+	// MUST return `UNIMPLEMENTED`. Clients MUST check `pqCompactSupport`.
 	PoolType_PQ_TRANSPARENT PoolType = 5
 )
 
@@ -209,11 +199,8 @@ func (x *BlockID) GetHash() []byte {
 // behavior of returning only data relevant to the shielded (Sapling, Orchard,
 // and Ironwood) pools; otherwise, the server should prune `CompactBlock`s
 // returned to include only data relevant to the requested pool types. Clients MUST
-// verify that the version of the server they are connected to are capable
-// of returning pruned and/or transparent data before setting `poolTypes`
-// to a non-empty value, and that `LightdInfo.pqCompactSupport` is true before
-// naming `PQ_TRANSPARENT`: a server that does not know a pool type may return
-// no data for it.
+// verify server support before setting `poolTypes`, and MUST check
+// `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT`.
 type BlockRange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Start         *BlockID               `protobuf:"bytes,1,opt,name=start,proto3" json:"start,omitempty"`
@@ -565,16 +552,10 @@ type LightdInfo struct {
 	UpgradeName                string                 `protobuf:"bytes,16,opt,name=upgradeName,proto3" json:"upgradeName,omitempty"`                               // name of next pending network upgrade, empty if none scheduled
 	UpgradeHeight              uint64                 `protobuf:"varint,17,opt,name=upgradeHeight,proto3" json:"upgradeHeight,omitempty"`                          // height of next pending upgrade, zero if none is scheduled
 	LightwalletProtocolVersion string                 `protobuf:"bytes,18,opt,name=lightwalletProtocolVersion,proto3" json:"lightwalletProtocolVersion,omitempty"` // version of https://github.com/zcash/lightwallet-protocol served by this server
-	// True when this server's transparent address RPCs accept post-quantum
-	// transparent addresses and populate `GetAddressUtxosReply.pq`.
-	PqTransparentSupport bool `protobuf:"varint,19,opt,name=pqTransparentSupport,proto3" json:"pqTransparentSupport,omitempty"`
-	// True when `GetBlock`, `GetBlockRange`, and `GetMempoolTx` extract and
-	// serve `CompactTx.pqVin` and `CompactTx.pqVout` for v7 transactions.
-	// Clients MUST verify `pqCompactSupport` is true before trusting a
-	// `PoolType.PQ_TRANSPARENT` scan as covering a block range.
-	PqCompactSupport bool `protobuf:"varint,20,opt,name=pqCompactSupport,proto3" json:"pqCompactSupport,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	PqTransparentSupport       bool                   `protobuf:"varint,19,opt,name=pqTransparentSupport,proto3" json:"pqTransparentSupport,omitempty"`            // true if address RPCs accept PQ lookup addresses and set `GetAddressUtxosReply.pq`
+	PqCompactSupport           bool                   `protobuf:"varint,20,opt,name=pqCompactSupport,proto3" json:"pqCompactSupport,omitempty"`                    // true if compact RPCs populate `CompactTx.pqVin` and `CompactTx.pqVout`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *LightdInfo) Reset() {
@@ -752,15 +733,11 @@ func (x *LightdInfo) GetPqCompactSupport() bool {
 // the specified block range. Non-default values for both the address and the
 // block range must be specified. Mempool transactions are not included.
 //
-// When `LightdInfo.pqTransparentSupport` is true, `address` may also be a
-// post-quantum (PQ) address: a ZIP 316 Revision 2 Unified Address that holds
-// one PQ receiver. See `Address`.
-//
 // The `poolTypes` field of the `range` argument should be ignored.
 // Implementations MAY consider it an error if any pool types are specified.
 type TransparentAddressBlockFilter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // legacy t-address or PQ transparent address
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // legacy t-address or PQ tu-address (see `Address` for lookup rules)
 	Range         *BlockRange            `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`     // start, end heights only
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -968,44 +945,20 @@ func (x *StandardFee) GetEstimatorVersion() uint32 {
 	return 0
 }
 
-// Address strings.
+// Transparent address string: a legacy t-address or, when
+// `LightdInfo.pqTransparentSupport` is true, a PQ lookup address.
 //
-// The address fields of `Address`, `AddressList`,
-// `TransparentAddressBlockFilter`, `GetAddressUtxosArg` and
-// `GetAddressUtxosReply` hold transparent addresses (t-addresses). When
-// `LightdInfo.pqTransparentSupport` is true, each of these strings may
-// instead be a post-quantum (PQ) address. The methods
-// that take them (`GetTaddressTxids`, `GetTaddressTransactions`,
-// `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
-// `GetAddressUtxosStream`) then also look up the coins of PQ addresses.
-//
-// A PQ address is a ZIP 316 Revision 2 Unified Address with the
-// human-readable part `tu` on Mainnet, `turegtest` on Regtest and `tutest`
-// on other test networks. Its only data item is one PQ receiver: typecode
-// 0x04 (provisional), whose 33 bytes are a 1-byte signature scheme followed
-// by the 32-byte commitment of a format 0 output. A Unified Address with any
-// other data item,
-// including a second receiver of any type, is not a PQ address. Metadata
-// items follow ZIP 316: Address Expiry (0xE0, 0xE1) is accepted and does not
-// affect the lookup, because an expired address can still hold coins; any
-// other MUST-understand item (0xE2 to 0xFC) makes the string invalid. A
-// server rejects a string longer than 256 characters, and accepts only the
-// human-readable part of the network it serves. The typecode is provisional
-// until a ZIP assigns it.
-//
-// Several strings can name one PQ key, for example with and without an
-// expiry item. A reply names the key by its canonical string: lowercase,
-// without metadata items, for the network the server serves.
-//
-// A server whose `pqTransparentSupport` is false returns `UNIMPLEMENTED` for
-// a valid PQ address. lightwalletd before v0.7.0-pq.0 returns
-// `INVALID_ARGUMENT`, because its address check accepts only t-addresses.
-// Either way, a wallet that sends a PQ address to such a server gets an
-// error, not an empty result. Clients MUST check `pqTransparentSupport`
-// before they send a PQ address.
+// A PQ lookup address is a ZIP 316 Revision 2 Unified Address (`tu`, `tutest`,
+// or `turegtest`, max 256 chars) whose only receiver is one `0x04` receiver
+// (33 bytes: scheme || commitment). Valid metadata items may also be present.
+// The lookup-address rules in the draft light client PQ ZIP
+// (https://github.com/zcash/zips/pull/1530) reject payment addresses with
+// other receivers, including Orchard. Expiry metadata is ignored; replies
+// return the lowercase, metadata-free string. Servers with
+// `pqTransparentSupport == false` return `UNIMPLEMENTED` for valid PQ addresses.
 type Address struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // t-address or PQ address
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // legacy t-address or PQ lookup address
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1049,7 +1002,7 @@ func (x *Address) GetAddress() string {
 
 type AddressList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // legacy t-addresses or PQ lookup addresses
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1411,16 +1364,12 @@ func (x *SubtreeRoot) GetCompletingBlockHeight() uint64 {
 	return 0
 }
 
-// Output metadata for a v7 post-quantum transparent output, which has no
-// legacy `scriptPubKey`.
+// Metadata for a v7 PQ transparent output (ZIP 273).
 type PqOutputData struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// One-byte output format (`0` for format 0: BLAKE2b-256 commitment personalized with "ZcashIP273Script").
-	Format uint32 `protobuf:"varint,1,opt,name=format,proto3" json:"format,omitempty"`
-	// One-byte signature scheme within `format` (`1` for Bonsai / ZPQ-B2SB-160).
-	Scheme uint32 `protobuf:"varint,2,opt,name=scheme,proto3" json:"scheme,omitempty"`
-	// Commitment to the spending script body (32-byte BLAKE2b-256 hash personalized with "ZcashIP273Script" for format 0).
-	Commitment    []byte `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"`
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Format        uint32                 `protobuf:"varint,1,opt,name=format,proto3" json:"format,omitempty"`        // Output format byte (0 for ZIP 273 format 0).
+	Scheme        uint32                 `protobuf:"varint,2,opt,name=scheme,proto3" json:"scheme,omitempty"`        // Signature scheme byte (1 for Bonsai).
+	Commitment    []byte                 `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"` // Script body commitment bytes (32 bytes for format 0).
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1478,11 +1427,9 @@ func (x *PqOutputData) GetCommitment() []byte {
 
 // Results are sorted by height, which makes it easy to issue another
 // request that picks up from where the previous left off.
-// When `LightdInfo.pqTransparentSupport` is true, `addresses` may contain
-// PQ addresses alongside legacy t-addresses. See `Address`.
 type GetAddressUtxosArg struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // t-addresses or PQ addresses
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"` // legacy t-addresses or PQ lookup addresses (see `Address`)
 	StartHeight   uint64                 `protobuf:"varint,2,opt,name=startHeight,proto3" json:"startHeight,omitempty"`
 	MaxEntries    uint32                 `protobuf:"varint,3,opt,name=maxEntries,proto3" json:"maxEntries,omitempty"` // zero means unlimited
 	unknownFields protoimpl.UnknownFields
@@ -1540,24 +1487,17 @@ func (x *GetAddressUtxosArg) GetMaxEntries() uint32 {
 	return 0
 }
 
-// A transparent or PQ coin. For a PQ coin, `address` is the canonical PQ
-// address (see `Address`), `script` is empty, and `pq` holds the output's
-// format, scheme and commitment.
 type GetAddressUtxosReply struct {
-	state   protoimpl.MessageState `protogen:"open.v1"`
-	Address string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"`
-	Txid    []byte                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
-	// Output index in the shared transparent outpoint space: legacy outputs
-	// occupy `0..n-1` and PQ outputs follow at `n + j`, where `n` is the
-	// transaction's transparent output count and `j` the output's position
-	// in the transparent bundle's PQ output list.
-	Index int32 `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`
-	// Populated with the legacy `scriptPubKey` for P2PKH/P2SH outputs; empty
-	// for post-quantum transparent outputs (where `pq` is set instead).
-	Script   []byte `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"`
-	ValueZat int64  `protobuf:"varint,4,opt,name=valueZat,proto3" json:"valueZat,omitempty"`
-	Height   uint64 `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
-	// Present iff this UTXO is a v7 post-quantum transparent output.
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Address  string                 `protobuf:"bytes,6,opt,name=address,proto3" json:"address,omitempty"` // t-address, or canonical PQ lookup address
+	Txid     []byte                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
+	Index    int32                  `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`  // shared transparent outpoint index (0..n-1 legacy, n + j PQ)
+	Script   []byte                 `protobuf:"bytes,3,opt,name=script,proto3" json:"script,omitempty"` // legacy `scriptPubKey`; empty for PQ outputs
+	ValueZat int64                  `protobuf:"varint,4,opt,name=valueZat,proto3" json:"valueZat,omitempty"`
+	Height   uint64                 `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
+	// Present for every PQ coin and absent for every legacy coin. Clients MUST
+	// test message presence, not `pq.format != 0`: format 0 is valid and proto3
+	// omits zero-valued scalar fields.
 	Pq            *PqOutputData `protobuf:"bytes,7,opt,name=pq,proto3" json:"pq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

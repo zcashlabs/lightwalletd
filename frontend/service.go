@@ -1217,12 +1217,12 @@ func parseMempoolTx(txidstr string, result json.RawMessage) (*parser.Transaction
 	if len(txdata) > 0 {
 		return nil, errors.New("extra data deserializing transaction")
 	}
-	txidBigEndian, err := hex.DecodeString(txidstr)
+	txidBigEndian, err := hash32.Decode(txidstr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode txid: %w", err)
 	}
 	// convert from big endian bytes to little endian and set as the txid
-	tx.SetTxID(hash32.Reverse(hash32.FromSlice(txidBigEndian)))
+	tx.SetTxID(hash32.Reverse(txidBigEndian))
 	return tx, nil
 }
 
@@ -1355,7 +1355,7 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 			return status.Errorf(codes.DataLoss,
 				"getAddressUtxos: output index %d out of int32 range", utxo.OutputIndex)
 		}
-		txidBigEndian, err := hex.DecodeString(utxo.Txid)
+		txidBigEndian, err := hash32.Decode(utxo.Txid)
 		if err != nil {
 			return status.Errorf(codes.Internal,
 				"getAddressUtxos: failed decode txid, error: %s", err.Error())
@@ -1363,7 +1363,7 @@ func getAddressUtxos(ctx context.Context, arg *walletrpc.GetAddressUtxosArg, f f
 		// When expressed as bytes, a txid must be little-endian.
 		reply := &walletrpc.GetAddressUtxosReply{
 			Address:  utxo.Address,
-			Txid:     hash32.ReverseSlice(txidBigEndian),
+			Txid:     hash32.ToSlice(hash32.Reverse(txidBigEndian)),
 			Index:    int32(utxo.OutputIndex),
 			ValueZat: int64(utxo.Satoshis),
 			Height:   uint64(utxo.Height),

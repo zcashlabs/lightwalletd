@@ -227,6 +227,7 @@ type v7ReferenceVectorFile struct {
 	Vectors []struct {
 		Name              string `json:"name"`
 		ConsensusBranchID string `json:"consensusBranchId"`
+		Coinbase          bool   `json:"coinbase"`
 		TxInCount         int    `json:"txInCount"`
 		TxOutCount        int    `json:"txOutCount"`
 		PqInCount         int    `json:"pqInCount"`
@@ -278,8 +279,8 @@ func TestZip248V7ReferenceVectors(t *testing.T) {
 			if tx.consensusBranchID != uint32(wantBranch) {
 				t.Errorf("consensusBranchID: have 0x%08X, want 0x%08X", tx.consensusBranchID, wantBranch)
 			}
-			if tx.isCoinbase() {
-				t.Error("non-coinbase reference vector reported isCoinbase() == true")
+			if tx.isCoinbase() != v.Coinbase {
+				t.Errorf("isCoinbase: have %v, want %v", tx.isCoinbase(), v.Coinbase)
 			}
 			if len(tx.pqInputs) != v.PqInCount {
 				t.Errorf("pqInputs: have %d, want %d", len(tx.pqInputs), v.PqInCount)
@@ -288,6 +289,9 @@ func TestZip248V7ReferenceVectors(t *testing.T) {
 				t.Errorf("pqOutputs: have %d, want %d", len(tx.pqOutputs), v.PqOutCount)
 			}
 			compact := tx.ToCompact(0)
+			if v.Coinbase && compact.Fee != 0 {
+				t.Errorf("coinbase compact fee: have %d, want 0", compact.Fee)
+			}
 			if len(compact.Vin) != v.TxInCount {
 				t.Errorf("vin: have %d, want %d", len(compact.Vin), v.TxInCount)
 			}

@@ -580,6 +580,65 @@ func TestCap2GetBlockRangeRejectsPQTransparentWhenUnsupported(t *testing.T) {
 	}
 }
 
+func TestCap2GetBlockGatesPQFieldsOnPQCompactSupport(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+
+	dir := t.TempDir()
+	cache := NewBlockCache(dir, "unittestnet", 1, -1)
+	defer cache.Close()
+
+	blk := makeSyntheticBlock(1, 0x01, nil)
+	blk.Vtx = []*walletrpc.CompactTx{
+		{
+			Index: 0,
+			Txid:  bytes.Repeat([]byte{0xaa}, 32),
+			Vout:  []*walletrpc.TxOut{{Value: 100, ScriptPubKey: []byte{0x51}}},
+			PqVin: []*walletrpc.CompactTxIn{{PrevoutTxid: bytes.Repeat([]byte{0xbb}, 32), PrevoutIndex: 1}},
+			PqVout: []*walletrpc.CompactPqTxOut{{
+				Value:      500,
+				Format:     0,
+				Scheme:     1,
+				Commitment: bytes.Repeat([]byte{0xcc}, 32),
+				Index:      1,
+			}},
+		},
+	}
+	if err := cache.Add(1, blk); err != nil {
+		t.Fatal(err)
+	}
+
+	// When PqCompactSupport is false (even with PqTransparentSupport true),
+	// GetBlock must omit PqVin and PqVout while preserving legacy fields.
+	SetPQSupport(pqaddress.HRPMainnet, true)
+	SetPQCompactSupport(false)
+	got, err := GetBlock(context.Background(), cache, 1)
+	if err != nil {
+		t.Fatalf("GetBlock with PqCompactSupport=false failed: %v", err)
+	}
+	if len(got.Vtx) != 1 {
+		t.Fatalf("expected 1 tx, got %d", len(got.Vtx))
+	}
+	if len(got.Vtx[0].PqVin) != 0 || len(got.Vtx[0].PqVout) != 0 {
+		t.Fatalf("expected empty PqVin/PqVout when PqCompactSupport=false, got pqVin=%d pqVout=%d",
+			len(got.Vtx[0].PqVin), len(got.Vtx[0].PqVout))
+	}
+	if len(got.Vtx[0].Vout) != 1 {
+		t.Fatalf("expected legacy Vout preserved, got %d", len(got.Vtx[0].Vout))
+	}
+
+	// Re-enabling PqCompactSupport returns the full cached PQ fields intact.
+	SetPQCompactSupport(true)
+	got, err = GetBlock(context.Background(), cache, 1)
+	if err != nil {
+		t.Fatalf("GetBlock with PqCompactSupport=true failed: %v", err)
+	}
+	if len(got.Vtx[0].PqVin) != 1 || len(got.Vtx[0].PqVout) != 1 {
+		t.Fatalf("expected PqVin=1 PqVout=1 when PqCompactSupport=true, got pqVin=%d pqVout=%d",
+			len(got.Vtx[0].PqVin), len(got.Vtx[0].PqVout))
+	}
+}
+
 func TestReorg1ParallelIngestorSameHeightAndTreeCache(t *testing.T) {
 	testT = t
 	defer resetGlobals()

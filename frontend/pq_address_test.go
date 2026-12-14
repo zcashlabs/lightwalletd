@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"math/rand"
 	"os"
 	"reflect"
 	"strings"
@@ -704,4 +705,43 @@ func TestUnknownFormat0PQSchemeHandling(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBackendMalformedTxidDoesNotPanic(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+	lwd, cache := testsetup()
+	defer cache.Close()
+	common.SetPQSupport(pqaddress.HRPMainnet, true)
+
+	for _, badTxid := range []string{"abcd", strings.Repeat("aa", 31), strings.Repeat("aa", 33), "not-hex"} {
+		t.Run("getAddressUtxos/"+badTxid, func(t *testing.T) {
+			common.RawRequest = func(context.Context, string, []json.RawMessage) (json.RawMessage, error) {
+				return json.Marshal([]common.ZcashdRpcReplyGetaddressutxos{{
+					Address:     pqAddrMainnet,
+					Txid:        badTxid,
+					OutputIndex: 0,
+					Satoshis:    1000,
+					Height:      10,
+				}})
+			}
+			_, err := lwd.GetAddressUtxos(context.Background(), &walletrpc.GetAddressUtxosArg{
+				Addresses: []string{pqAddrMainnet},
+			})
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("bad txid %q: got %v (code=%v), want Internal", badTxid, err, status.Code(err))
+			}
+		})
+
+		t.Run("parseMempoolTx/"+badTxid, func(t *testing.T) {
+			rawV7 := buildSyntheticMempoolV7(rand.New(rand.NewSource(1)), true, true, false, false)
+			encoded, err := json.Marshal(hex.EncodeToString(rawV7))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parseMempoolTx(badTxid, encoded); err == nil {
+				t.Fatalf("parseMempoolTx(%q): expected error, got nil", badTxid)
+			}
+		})
+	}
 }
