@@ -6,6 +6,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -271,32 +272,10 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 			"GetTaddressTransactions: getaddresstxids failed, error: %s", rpcErr.Error())
 	}
 
-	var txids []string
-	err = json.Unmarshal(result, &txids)
+	uniqueTxids, err := decodeUniqueTxids(timeout, result, maxTaddrTxids)
+	result = nil
 	if err != nil {
-		return status.Errorf(codes.Unknown,
-			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: %s", err.Error())
-	}
-
-	// Validate and deduplicate txids in first-seen order before fetching raw
-	// transactions. Backends may return a txid more than once (for example,
-	// when a transaction both spends and creates outputs for the same address)
-	// or with varying hex case, and a malformed entry must fail the reply
-	// rather than panic or stream partial history.
-	seen := make(map[hash32.T]struct{}, len(txids))
-	uniqueTxids := make([]hash32.T, 0, len(txids))
-	for i, txidstr := range txids {
-		txidBigEndian, err := hash32.Decode(txidstr)
-		if err != nil {
-			return status.Errorf(codes.Internal,
-				"GetTaddressTransactions: invalid txid at index %d in getaddresstxids reply: expected 32-byte hex string",
-				i)
-		}
-		if _, dup := seen[txidBigEndian]; dup {
-			continue
-		}
-		seen[txidBigEndian] = struct{}{}
-		uniqueTxids = append(uniqueTxids, txidBigEndian)
+		return err
 	}
 
 	for _, txidBigEndian := range uniqueTxids {
@@ -320,6 +299,78 @@ func (s *lwdStreamer) GetTaddressTransactions(addressBlockFilter *walletrpc.Tran
 		}
 	}
 	return nil
+}
+
+// maxTaddrTxids bounds the number of raw txid entries accepted from a single
+// getaddresstxids reply. A variable so unit tests can exercise the cap directly.
+// Because GetTaddressTransactions performs a serial getrawtransaction fan-out
+// within a 30-second deadline, a larger reply cannot complete in one call;
+// failing fast bounds per-request memory and CPU while never returning partial
+// history.
+var maxTaddrTxids = 100_000
+
+// decodeUniqueTxids streams a JSON array of 32-byte hex txids from raw,
+// validates every entry, and returns unique decoded txids in first-seen order.
+// It enforces limit on raw entries, observes ctx cancellation/deadline during
+// decoding, and avoids allocating an intermediate []string slice or
+// over-allocating map/slice capacity for duplicate-heavy replies.
+func decodeUniqueTxids(ctx context.Context, raw json.RawMessage, limit int) ([]hash32.T, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, status.Errorf(codes.Unknown,
+			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: %s", err.Error())
+	}
+	if tok == nil {
+		// JSON null decodes to an empty slice, matching json.Unmarshal.
+		if _, err := dec.Token(); err != io.EOF {
+			return nil, status.Errorf(codes.Unknown,
+				"GetTaddressTransactions: error unmarshalling getaddresstxids reply: unexpected trailing data")
+		}
+		return nil, nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return nil, status.Errorf(codes.Unknown,
+			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: expected JSON array")
+	}
+
+	seen := make(map[hash32.T]struct{})
+	var uniqueTxids []hash32.T
+	for i := 0; dec.More(); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		if i >= limit {
+			return nil, status.Errorf(codes.ResourceExhausted,
+				"GetTaddressTransactions: too many transaction IDs in range (limit %d); narrow the block range",
+				limit)
+		}
+		var txidstr string
+		if err := dec.Decode(&txidstr); err != nil {
+			return nil, status.Errorf(codes.Unknown,
+				"GetTaddressTransactions: error unmarshalling getaddresstxids reply: %s", err.Error())
+		}
+		txidBigEndian, err := hash32.Decode(txidstr)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal,
+				"GetTaddressTransactions: invalid txid at index %d in getaddresstxids reply: expected 32-byte hex string",
+				i)
+		}
+		if _, dup := seen[txidBigEndian]; dup {
+			continue
+		}
+		seen[txidBigEndian] = struct{}{}
+		uniqueTxids = append(uniqueTxids, txidBigEndian)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, status.Errorf(codes.Unknown,
+			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: %s", err.Error())
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, status.Errorf(codes.Unknown,
+			"GetTaddressTransactions: error unmarshalling getaddresstxids reply: unexpected trailing data")
+	}
+	return uniqueTxids, nil
 }
 
 // This method is deprecated; use GetTaddressTransactions instead. The two functions have the

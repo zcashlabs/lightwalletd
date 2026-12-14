@@ -186,3 +186,131 @@ func TestTaddressHistoryDeduplication(t *testing.T) {
 		}
 	}
 }
+
+type ctxTaddrTxCollector struct {
+	taddrTxCollector
+	ctx context.Context
+}
+
+func (c *ctxTaddrTxCollector) Context() context.Context { return c.ctx }
+
+func TestTaddressHistoryBoundsAndCancellation(t *testing.T) {
+	testT = t
+	defer resetGlobals()
+
+	const (
+		txidA = "a1b2c3d400000000000000000000000000000000000000000000000000000001"
+		txidB = "b1c2d3e400000000000000000000000000000000000000000000000000000002"
+	)
+
+	t.Run("enforces_txid_cap_on_duplicate_heavy_reply", func(t *testing.T) {
+		prev := maxTaddrTxids
+		maxTaddrTxids = 3
+		defer func() { maxTaddrTxids = prev }()
+
+		lwd, cache := testsetup()
+		defer cache.Close()
+		common.SetPQSupport(pqaddress.HRPRegtest, true)
+
+		fetches := 0
+		common.RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
+			if method == "getaddresstxids" {
+				return json.Marshal([]string{txidA, txidA, txidA, txidA})
+			}
+			fetches++
+			return nil, fmt.Errorf("unexpected method %s", method)
+		}
+
+		filter := &walletrpc.TransparentAddressBlockFilter{
+			Address: pqAddrRegtest,
+			Range:   &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: 100}, End: &walletrpc.BlockID{Height: 120}},
+		}
+		err := lwd.GetTaddressTransactions(filter, &taddrTxCollector{})
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("status = %s (%v), want ResourceExhausted", status.Code(err), err)
+		}
+		if fetches != 0 {
+			t.Fatalf("fetches = %d, want 0", fetches)
+		}
+	})
+
+	t.Run("accepts_reply_at_exact_cap", func(t *testing.T) {
+		prev := maxTaddrTxids
+		maxTaddrTxids = 3
+		defer func() { maxTaddrTxids = prev }()
+
+		lwd, cache := testsetup()
+		defer cache.Close()
+		common.SetPQSupport(pqaddress.HRPRegtest, true)
+
+		common.RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
+			switch method {
+			case "getaddresstxids":
+				return json.Marshal([]string{txidA, txidB, txidA})
+			case "getrawtransaction":
+				return json.Marshal(&common.ZcashdRpcReplyGetrawtransaction{Hex: "0701aa", Height: 105})
+			default:
+				return nil, fmt.Errorf("unexpected method %s", method)
+			}
+		}
+
+		filter := &walletrpc.TransparentAddressBlockFilter{
+			Address: pqAddrRegtest,
+			Range:   &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: 100}, End: &walletrpc.BlockID{Height: 120}},
+		}
+		collector := &taddrTxCollector{}
+		if err := lwd.GetTaddressTransactions(filter, collector); err != nil {
+			t.Fatalf("unexpected error at exact cap: %v", err)
+		}
+		if len(collector.txs) != 2 {
+			t.Fatalf("sent = %d, want 2 unique txs", len(collector.txs))
+		}
+	})
+
+	t.Run("stops_validation_on_context_cancel", func(t *testing.T) {
+		lwd, cache := testsetup()
+		defer cache.Close()
+		common.SetPQSupport(pqaddress.HRPRegtest, true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		fetches := 0
+		common.RawRequest = func(_ context.Context, method string, _ []json.RawMessage) (json.RawMessage, error) {
+			if method == "getaddresstxids" {
+				// Simulate client cancellation arriving just as the backend reply finishes.
+				cancel()
+				return json.Marshal([]string{txidA, txidB})
+			}
+			fetches++
+			return nil, fmt.Errorf("unexpected method %s", method)
+		}
+
+		filter := &walletrpc.TransparentAddressBlockFilter{
+			Address: pqAddrRegtest,
+			Range:   &walletrpc.BlockRange{Start: &walletrpc.BlockID{Height: 100}, End: &walletrpc.BlockID{Height: 120}},
+		}
+		err := lwd.GetTaddressTransactions(filter, &ctxTaddrTxCollector{ctx: ctx})
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("status = %s (%v), want Canceled", status.Code(err), err)
+		}
+		if fetches != 0 {
+			t.Fatalf("fetches = %d, want 0", fetches)
+		}
+	})
+
+	t.Run("handles_json_null_and_malformed_shapes", func(t *testing.T) {
+		got, err := decodeUniqueTxids(context.Background(), json.RawMessage("null"), 10)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("null: got (%v, %v), want empty nil", got, err)
+		}
+		for name, raw := range map[string]string{
+			"object":           `{}`,
+			"truncated_array":  `["` + txidA + `"`,
+			"trailing_garbage": `[] 123`,
+			"non_string_elem":  `[123]`,
+		} {
+			if _, err := decodeUniqueTxids(context.Background(), json.RawMessage(raw), 10); status.Code(err) != codes.Unknown {
+				t.Errorf("%s: status = %s (%v), want Unknown", name, status.Code(err), err)
+			}
+		}
+	})
+}
