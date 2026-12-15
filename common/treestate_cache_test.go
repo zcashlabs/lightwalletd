@@ -380,3 +380,39 @@ func TestTreeStateCacheTTLBurstRequests(t *testing.T) {
 		}
 	}
 }
+
+// A tree state cached while the node followed a fork must be replaceable by
+// the canonical one for the same height, in memory and after a restart.
+func TestTreeStateCachePutReplacesForkEntry(t *testing.T) {
+	logger := logrus.New()
+	Log = logger.WithFields(logrus.Fields{"app": "test"})
+	tmpDir := t.TempDir()
+
+	fork := &walletrpc.TreeState{Network: "testnet", Height: 950, Hash: "f0f0", SaplingTree: "fork"}
+	canon := &walletrpc.TreeState{Network: "testnet", Height: 950, Hash: "c0c0", SaplingTree: "canonical"}
+
+	cache := NewTreeStateCache(tmpDir, "testnet", 100, 1000)
+	if err := cache.Put(fork); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Put(canon); err != nil {
+		t.Fatal(err)
+	}
+	// Putting the same block again is a no-op.
+	if err := cache.Put(canon); err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.Get(950, 1100); got == nil || got.Hash != "c0c0" || got.SaplingTree != "canonical" {
+		t.Fatalf("after replace got %v, want the canonical entry", got)
+	}
+	if got := cache.GetByHash("c0c0", 1100); got == nil || got.Height != 950 {
+		t.Fatalf("GetByHash(canonical) = %v", got)
+	}
+	cache.Close()
+
+	reopened := NewTreeStateCache(tmpDir, "testnet", 100, 1000)
+	defer reopened.Close()
+	if got := reopened.Get(950, 1100); got == nil || got.Hash != "c0c0" {
+		t.Fatalf("after restart got %v, want the canonical entry", got)
+	}
+}

@@ -314,8 +314,10 @@ func (c *TreeStateCache) Put(ts *walletrpc.TreeState) error {
 		return nil
 	}
 
-	// Don't cache if already present
-	if _, ok := c.heightIndex[height]; ok {
+	// Don't cache if already present. An entry for another block at this
+	// height (left from a fork) is replaced: the new entry is appended, and
+	// loadIndex keeps the last entry for a height.
+	if e, ok := c.heightIndex[height]; ok && e.hash == ts.Hash {
 		return nil
 	}
 

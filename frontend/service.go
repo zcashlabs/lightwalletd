@@ -593,6 +593,19 @@ func (s *lwdStreamer) GetBlockRangeNullifiers(span *walletrpc.BlockRange, resp w
 // blockHashLen is the length in bytes of a Zcash block hash.
 const blockHashLen = len(hash32.T{})
 
+// treeStateOnChain reports whether a tree state cached by height belongs to
+// the chain in the block cache. Entries are cached by height, so one written
+// while the node followed another fork would otherwise keep being served
+// after the chain moved on. If the block cache cannot confirm the hash, the
+// caller asks the node instead.
+func (s *lwdStreamer) treeStateOnChain(ts *walletrpc.TreeState) bool {
+	block := s.cache.Get(int(ts.Height))
+	if block == nil || len(block.Hash) != blockHashLen {
+		return false
+	}
+	return ts.Hash == hash32.Encode(hash32.Reverse(hash32.FromSlice(block.Hash)))
+}
+
 // The block can be specified by either height or hash.
 func (s *lwdStreamer) GetTreeState(ctx context.Context, id *walletrpc.BlockID) (*walletrpc.TreeState, error) {
 	if id.Height == 0 && id.Hash == nil {
@@ -605,8 +618,11 @@ func (s *lwdStreamer) GetTreeState(ctx context.Context, id *walletrpc.BlockID) (
 		currentTip := s.cache.GetLatestHeight()
 		if id.Height > 0 {
 			if cached := s.treeStateCache.Get(id.Height, currentTip); cached != nil {
-				common.Log.Debugf("gRPC GetTreeState(height=%d) - cache hit\n", id.Height)
-				return cached, nil
+				if s.treeStateOnChain(cached) {
+					common.Log.Debugf("gRPC GetTreeState(height=%d) - cache hit\n", id.Height)
+					return cached, nil
+				}
+				common.Log.Debugf("gRPC GetTreeState(height=%d) - cached entry is off chain\n", id.Height)
 			}
 		} else if id.Hash != nil {
 			hash := hex.EncodeToString(id.Hash)
